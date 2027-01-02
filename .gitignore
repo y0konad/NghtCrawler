@@ -1,0 +1,17 @@
+# Compilación de Blood
+.blood/
+build/
+
+# Caché local de herramientas
+.atl/
+
+# Secretos y datos locales
+.env
+.env.*
+*.key
+*.pem
+*.nc
+*.ncb
+*.db
+*.sqlite
+*.log
