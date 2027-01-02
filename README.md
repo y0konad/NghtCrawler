@@ -1,7 +1,10 @@
-# Sesiones Pi
+<p align="center">
+  <img src="blood/recursos/nghtcrawler.png" width="180" alt="Logo de NghtCrawler">
+</p>
 
-App de escritorio nativa que reemplaza la terminal de Pi. Está escrita en Blood y usa el `pi`
-instalado, con todo Gentle AI, como motor.
+<h1 align="center">NghtCrawler</h1>
+
+NghtCrawler es una aplicación de escritorio nativa, escrita en Blood, que reemplaza la terminal de Pi con una interfaz oscura y minimalista. Usa el `pi` instalado y todo Gentle AI como motor (`--mode rpc`), sin modificar su configuración, y reúne en una sola ventana tus workspaces, conversaciones en vivo, modos de permisos y consumo de tokens.
 
 ## Empezar
 
@@ -11,13 +14,8 @@ blood build sessions.main -o ./build/sessions
 ./build/sessions
 ```
 
-## Dónde está cada cosa
+Más detalles sobre uso, atajos, ajustes e instalación en [blood/README.md](blood/README.md), y sobre diseño y animaciones en [blood/DISENO.md](blood/DISENO.md).
 
-| Lugar | Contenido |
-|---|---|
-| `blood/` | La app |
-| `blood/README.md` | Qué hace, atajos, ajustes y compilación |
-| `AGENTS.md` | Guía para que una IA trabaje en el proyecto |
-| `odd/tasks/pi-escritorio.md` | Pedidos, tareas hechas y pendientes |
+## Licencia
 
-Licencia MIT, en `LICENSE`.
+MIT (ver [`LICENSE`](LICENSE)).

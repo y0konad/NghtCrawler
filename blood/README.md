@@ -1,4 +1,4 @@
-# Sesiones Pi
+# NghtCrawler
 
 Aplicación de escritorio nativa escrita en Blood con `pkg/ui` para chatear con
 Pi y recorrer todas sus sesiones en una sola ventana. Pi sigue siendo el motor:
@@ -16,10 +16,21 @@ las extensiones y el razonamiento de Gentle AI que ya tiene el usuario.
   está vacío; con texto, lo envía y Pi lo toma en medio de la tarea.
 - Permisos y preguntas de Pi aparecen en una tarjeta sobre el campo.
 - Hay un solo Pi a la vez. Se pueden mirar otras conversaciones mientras
-  responde; el chat en curso queda a la vista en su workspace con un punto de
-  color. Cerrar la ventana cierra Pi.
+  responde; el chat en curso lleva un punto de color en su workspace, también con la
+  tarjeta plegada. Cerrar la ventana cierra Pi.
 - Si Pi no llega a arrancar, el texto vuelve al campo.
+- Las imágenes que se envían quedan a la vista en la conversación, también al reabrirla. Las de sesiones
+  hechas en la terminal se indican con su cantidad.
 - Límites actuales: el campo es de una línea y el Markdown se muestra sin formato.
+
+## Nombre de la sesión
+
+Un clic en el título lo edita. Enter o un clic en otra parte lo guarda; Escape lo descarta. Cambia
+en la barra superior y en la lateral.
+
+Solo cambia el nombre. Es una línea que Pi agrega al final de la sesión (`session_info`, la misma de
+`/name`): no toca la conversación ni llega al modelo. Con el chat abierto lo guarda ese Pi; en una
+sesión guardada, `pi/nombre.mjs`, que usa el código de sesiones de Pi.
 
 ## Modelo y razonamiento
 
@@ -32,14 +43,27 @@ para el chat abierto y los siguientes, y no modifica la configuración de Pi.
 
 ## Contexto y memoria
 
-Arriba a la derecha del chat se ve cuánto contexto lleva la conversación y con cuánto se
-compacta: `contexto 120,0k de 250,0k`. Al llegar al límite, Pi resume lo anterior y sigue con la
-tarea sin cortarla. El dato desaparece hasta la siguiente respuesta, que trae el valor nuevo.
+Arriba a la derecha de cada conversación se ve lo que lleva consumido:
+
+- **Contexto**: cuánto ocupa y con cuánto se compacta (`120,0k de 250,0k`). El anillo se llena a la
+  par y cambia a ámbar desde el 85 %.
+- **Entrada** y **Salida**: tokens de toda la sesión. La entrada incluye lo leído de caché, que
+  cuesta menos.
+- **Gasto**: el costo que informó el proveedor.
+
+Lo que la sesión no registró se omite. En una ventana angosta quedan solo el contexto y el gasto. Al llegar al límite, Pi resume lo anterior y sigue con la
+tarea sin cortarla. El contexto desaparece hasta la siguiente respuesta, que trae el valor nuevo.
 
 El límite es `limite_contexto`, en `pi/perfil.json`. Con 250.000, el historial del usuario habría
 gastado un 8 % menos que con el límite de Pi (400.000), sin contar las respuestas. Más bajo compacta
 más seguido y pierde más detalle; más alto relee más en cada paso. Una conversación vieja que ya lo
 supera se compacta al continuarla.
+
+Compactar no abre otra sesión: el resumen se agrega al mismo archivo y la charla sigue ahí. Al volver,
+incluso después de cerrar la app, Pi recibe el mismo resumen y los mismos mensajes recientes que
+tenía, y se recupera el modo de permisos de esa sesión (`~/.local/share/sesiones-pi/modos.jsonl`).
+El nivel de razonamiento es el de los ajustes, igual para todas. Una tarea interrumpida al cerrar
+la app no se reanuda sola: hay que pedirle que siga.
 
 Engram no necesita nada de la app: su extensión guarda cada resumen de compactación y le devuelve
 a Pi la memoria reciente del proyecto con el mensaje siguiente.
@@ -68,6 +92,12 @@ el comando oficial `/gentle:mode` y muestra el que Gentle confirma.
 | Normal | Pregunta antes de las acciones sensibles |
 | Yolo | No pregunta por el trabajo habitual; las acciones destructivas sí |
 | Super Yolo | No pregunta nada; las rutas privadas siguen bloqueadas |
+| CTF (violeta) | Carga el método de CTF del usuario, con los permisos de Super Yolo |
+| Box (verde) | Carga el método de Hack The Box del usuario, con los permisos de Super Yolo |
+
+CTF y Box son extensiones propias del usuario en Pi (`/ctf` y `/box`): la app solo las enciende y las
+apaga. Sin ellas instaladas, elegir uno avisa que no se pudo activar. Al pasar de uno a otro modo se
+apaga primero el que está, porque al apagarse restaura los permisos anteriores.
 
 El cambio vale para el chat en curso y los que se empiecen después, hasta cerrar
 la app. No modifica el valor por defecto de Pi, que se lee de
@@ -88,7 +118,14 @@ La lista se guarda en `~/.local/share/sesiones-pi/workspaces.jsonl`. La primera 
 anteriores no se muestran, pero siguen en `~/.pi/agent` y en `/resume` de Pi. Para
 verlas en la app, poner ahí una fecha anterior con el mismo formato y reiniciarla.
 
-## Adjuntar archivos
+## Adjuntar archivos y pegar capturas
+
+`Ctrl+V` en el campo pega el texto copiado o, si lo copiado es una imagen, la adjunta. La captura se
+guarda en `~/.local/share/sesiones-pi/capturas/`, donde queda para que Pi y la conversación la
+encuentren: la app no la borra. Necesita `wl-clipboard`.
+
+Las imágenes se ven en miniatura sobre el campo antes de enviarlas; la cruz las quita. Las achica
+ImageMagick en otro proceso. Sin él se adjuntan igual, con un cuadro en lugar de la miniatura.
 
 El `+` del campo abre el selector de archivos del escritorio en la carpeta del chat.
 Se pueden elegir varios archivos, de cualquier tipo. Necesita `zenity`. Pi recibe la
@@ -135,8 +172,8 @@ mover las dos.
   - El borde de color marca el workspace elegido con su `+`. Una carpeta recién agregada
     recibe el próximo chat, pero no se marca.
   - "Workspaces": una tarjeta por carpeta agregada. El `+` del título agrega otra;
-    el `+` de la tarjeta empieza un chat ahí; el reloj, o un clic en la tarjeta,
-    despliega sus conversaciones (ocho, y el resto con "Ver más"). "Quitar de la
+    el `+` de la tarjeta empieza un chat ahí; la flecha, o un clic en la tarjeta,
+    despliega y pliega sus conversaciones (ocho, y el resto con "Ver más"). "Quitar de la
     lista" no borra la carpeta ni sus sesiones. No se listan las sesiones de
     subagentes ni las carpetas que ya no existen.
   - Pie con la foto, el nombre del usuario y la tuerca de ajustes. La foto es `recursos/perfil.rgba`:
@@ -147,15 +184,15 @@ mover las dos.
   el uso de tokens y, debajo, la carpeta de trabajo y los
   totales de la barra lateral (`3 sesiones · 2 workspaces`).
 - **Vista de conversación**:
-  - Título y `proyecto · fecha · modelo` arriba; `← Inicio` para volver.
+  - Título, `proyecto · fecha · modelo` y consumo arriba; `← Inicio` para volver. En el
+    chat abierto, el estado (`Listo`, `Respondiendo`) reemplaza a la fecha.
   - Metadatos que registró Pi: versión del formato, si es una bifurcación, nivel
-    de razonamiento, contexto de la última respuesta, tokens de salida, costo y
-    compactaciones. Lo que la sesión no registró se omite.
+    de razonamiento y compactaciones. Lo que la sesión no registró se omite.
   - Línea de plan (`Plan 5/6 · tarea en curso`) si la sesión guardó una lista de
     tareas de `gentle-todo-state`.
   - Hilo desplazable, con la posición de scroll separada por archivo:
-    - `VOS`, con la cantidad de imágenes adjuntas si las hay.
-    - `ASISTENTE`.
+    - Lo que escribió el usuario, a la derecha y sin etiqueta, con sus imágenes encima.
+    - `Agente`.
     - `HERRAMIENTA · nombre · argumentos`, recortados a 120 caracteres.
     - `RESULTADO`, o `ERROR · herramienta` si falló; hasta 600 caracteres.
     - `COMANDO`: comandos de shell que ejecutó el usuario.
@@ -172,7 +209,7 @@ mover las dos.
   todas, no solo la activa.
 - Los mensajes conservan sus saltos de línea y se recortan a 16000 caracteres. Se
   conservan como máximo las últimas 800 entradas de cada sesión.
-- La app nunca escribe en los transcripts: eso lo hace Pi al chatear. Solo guarda su
+- La app nunca escribe en los transcripts: eso lo hace Pi, al chatear o al cambiar un nombre. Solo guarda su
   lista de workspaces y sus ajustes.
 
 ## Origen de los datos
@@ -188,8 +225,8 @@ Para armar la lista no se lee cada archivo completo: se abre con
 (para `modelId`) y el primer mensaje `"role":"user"` con una parte
 `"type":"text"` (que pasa a ser el título, recortado a 90 caracteres). Ahí
 se corta la lectura de ese archivo, salvo hasta 16 líneas más para encontrar el
-nombre (`session_info`), que reemplaza al título. Si el nombre está más lejos,
-se aplica al abrir la sesión. Las cabeceras ya leídas quedan cacheadas
+nombre (`session_info`), que reemplaza al título. Los nombres que están más lejos
+se buscan con `grep` una vez, al abrir la app, sin trabar la ventana. Las cabeceras ya leídas quedan cacheadas
 por ruta, así que un refresco solo abre archivos nuevos o desconocidos.
 El hilo de una sesión se lee completo recién al abrirla y se
 cachea por ruta con su tamaño y `mtime`, de modo que un refresco solo lo
@@ -202,6 +239,7 @@ relee si el archivo cambió.
 | `Enter` | Enviar; en el buscador de carpetas, elegir la primera |
 | `Backspace` | Volver de la conversación al inicio |
 | `r` | Actualizar en el momento, releyendo entera la conversación abierta |
+| `Ctrl+V` | Pegar texto o adjuntar la imagen copiada |
 | `t` | Desplegar o plegar todo el razonamiento |
 | `Esc` | Cerrar el panel abierto; si no hay, soltar el campo; después, detener a Pi, volver al inicio o salir |
 
@@ -215,7 +253,8 @@ se lee solo lo nuevo, así que no traba la ventana aunque el archivo sea enorme.
 Requisitos en Linux: Blood 0.0.22, Clang, driver Vulkan y `libwgpu_native.so`
 disponible en `/usr/local/lib` (o el prefijo que indique `rpath`), más las
 bibliotecas de desarrollo de Wayland, XCB, xkbcommon, FreeType, HarfBuzz,
-Fontconfig y D-Bus. Para adjuntar archivos, `zenity`.
+Fontconfig y D-Bus. Opcionales: `zenity` para adjuntar archivos,
+`wl-clipboard` para pegar capturas e ImageMagick para verlas.
 
 ```sh
 cd blood
@@ -241,6 +280,20 @@ Tiempos medidos tras cambiar una línea: 2,6 s la compilación normal, 2,1 s con
 1,7 s con `lld` y `--dev`. Desde cero, 8 s. Para el uso diario conviene la normal (sin
 `--dev`): el primer conteo de tokens tarda 0,3 s en lugar de 1,9 s.
 
+## Instalar en el menú de aplicaciones
+
+```sh
+escritorio/instalar.sh            # instala o actualiza
+escritorio/instalar.sh --quitar   # lo deshace
+```
+
+Agrega "NghtCrawler" con su logo y el comando `nghtcrawler`. Apunta a esta carpeta: al
+recompilar no hay que repetirlo; al mover el repositorio, sí. Un lanzador que lee la lista al arrancar,
+como `applaunch`, la muestra recién cuando se lo reinicia.
+
+`escritorio/lanzar.sh` agrega `~/.local/bin` al PATH, que es donde está `pi`: los lanzadores no heredan
+el de la terminal. El logo es `recursos/nghtcrawler.png`, de 256 píxeles y con fondo transparente.
+
 ## Ejecutar
 
 ```sh
@@ -255,6 +308,7 @@ setsid ./build/sessions >/tmp/pi-sessions-app.log 2>&1 &
 
 ## Estructura
 
+- `DISENO.md`: colores, tipografía, medidas y de dónde sale cada animación.
 - `../AGENTS.md`: guía para que una IA trabaje en el repositorio; `../CLAUDE.md` la importa.
 - `package.blood` / `workspace.blood`: manifiesto del paquete y miembros
   vendorizados.
@@ -263,13 +317,16 @@ setsid ./build/sessions >/tmp/pi-sessions-app.log 2>&1 &
 - `settings.blood`: tuerca y ventana de ajustes; `prefs.blood`: su lectura y guardado.
 - `backdrop.blood`: difuminado de lo que queda detrás de los ajustes.
 - `paint.blood`: paleta por tema y color, iconos y botones compartidos.
+- `names.blood`: nombre de las sesiones: edición, guardado y búsqueda de los existentes.
+- `photos.blood`: miniaturas de las imágenes y lectura del portapapeles.
 - `usage.blood`: conteo de tokens por día y calendario.
 - `files.blood`: selector de archivos, búsqueda de carpetas y armado de adjuntos.
 - `chat.blood`: estado del chat en vivo y protocolo RPC de Pi, sin procesos.
 - `engine.blood`: lanza Pi con el perfil, le escribe y lo lee sin bloquear, y lo
   cierra.
-- `recursos/`: foto del usuario.
-- `pi/`: perfil de la app (`perfil.json`) y la extensión que lo aplica.
+- `recursos/`: foto del usuario y logo.
+- `escritorio/`: instalador y lanzador para el menú de aplicaciones.
+- `pi/`: perfil de la app (`perfil.json`), la extensión que lo aplica y `nombre.mjs`.
 - `model.blood`: tipos (`SessionInfo`, `Entry`, `Project`) y helpers puros
   (recorte, una línea, plegado de mayúsculas, fecha, rutas, proyectos y
   workspaces).

@@ -1,7 +1,7 @@
 # Pi de escritorio (app Blood sobre `pi --mode rpc`)
 
 Objetivo: que `blood/` pase de visor de sesiones a reemplazo de la terminal de Pi, con Pi y Gentle AI como motor.
-Rama: main (repositorio nuevo, sin commits) · Entrega: ask-on-risk · Tests: `cd blood && blood test`
+Rama: main · Entrega: ask-on-risk · Tests: `cd blood && blood test`
 
 ## Specs
 
@@ -25,6 +25,11 @@ Rama: main (repositorio nuevo, sin commits) · Entrega: ask-on-risk · Tests: `c
 - S18 Guía para IA: "crea un archivo para que cualquier ia que quiera meter mano al proyecto entienda le digo lee y sabe"; "que este en la carpeta de nghtwawaler entiendes".
 - S19 Contexto: "ahora revisaremos la compactacion , engram y los tokens de la sesion okey revisa eso y dime que seria mejor y adpta para que se use de la mejro manera". Supuesto: solo la app; el Pi de la terminal conserva su límite de 400.000.
 - S20 Repositorio: "sesiones pi sera el nuevo objetivo de este repositorio", "borra lo otro", "actualiza el agents y el claude como unico". Borde: "que no tenga ese borde si aun no lo selecciono".
+- S21 Continuidad: "lo de compactar que sea en la misma sesion para no estar cambiando sesiones una tras otra y cuando vuelva a esa sesion siga trabajando de la misma manera".
+- S22 Sesión: "poder cambiar de nombre a la sesion , revisa si afecta en algo sino que solo cambies el nombre"; "eso de listo mejoralo que se vea mejor que tengamos datos de lo que estamos gastando y consuminedo que sea tipo claude web"; "no le pongas vos solo el texto que escribimos"; "no le pongas la estrellita en razonamiento que quede sin icono"; "no pongas asistente ponle Agente"; la tarjeta del workspace "que se actualize con el titulo" y que se doble "como un menu".
+- S23 Imágenes, modos y lanzador: "si subo una foto oh una captura que se visualize la imagen"; "que pueda copiar y pegar capturas tambien para que mi agente las visualize"; "que todo tenga animaciones en la sesion"; el aviso sobre el campo no "se queda arriba" al cerrar los modos; "agrega ctf y box que ctf sea de un color y box sea verde"; "que se pueda iniciar en mi barra", "el logo que tenia", "lanzarlo como aplicaion desde mi pc"; "documenta todo", "de el diseño de donde saca animaciones y todo sobre el proyecto".
+- S24 Nombre: "la app se llama nghtcrawler".
+- S25 Publicación y README: "primero arregla esto pushea todo y mergea todo que este dentro del repo el readme manten el logo y el nghtceawler okey pero el texto de abajo cambialo que se mantenga minimalista entiendes okey revisalo y mejoralo que este todo pusheado , no hagas ningun cambio de diseño ninguno solo".
 
 ## Tasks
 
@@ -40,6 +45,11 @@ Rama: main (repositorio nuevo, sin commits) · Entrega: ask-on-risk · Tests: `c
 - T13 [S18] `AGENTS.md` y `CLAUDE.md` en la raíz — inline — hecho, sin commit
 - T14 [S19] Compactar a los 250.000 en la app, contexto a la vista en el chat y aviso de Gentle fijo — inline — hecho, sin commit: 104/104 tests
 - T15 [S20] Bóveda fuera del repositorio, guías y README únicos, borde solo al elegir — inline — hecho, sin commit: 104/104 tests
+- T16 [S21] Modo de permisos por sesión y compactación contada como ocupado — inline — hecho, sin commit: 107/107 tests
+- T17 [S22] Nombre de sesión, consumo en la barra superior, etiquetas del chat y tarjeta plegable — inline — hecho, sin commit: 115/115 tests
+- T18 [S23] Miniaturas y pegado de capturas, modos CTF y Box, sesión animada sin saltos, acceso en el menú de aplicaciones y `DISENO.md` — inline — hecho, sin commit: 125/125 tests
+- T19 [S24] Nombre NghtCrawler en la ventana, la barra lateral, el menú, el comando y los documentos — inline — hecho, sin commit: 125/125 tests
+- T20 [S25] README minimalista con logo, commits pendientes, rama `main` unificada en GitHub y descripción del repositorio — inline — hecho: 125/125 tests
 - T3 [S1,S3] Control: elegir otro modelo y comandos (el modo de permisos quedó en T6; el nivel de razonamiento, en T10) — pendiente
 - T4 [S1,S3] Vistas de lo más usado: subagentes, trabajos, tareas, memoria, web — pendiente
 - T5 [S1,S3] Resto: revisión, cambios, perfiles, skills, estadísticas — pendiente
@@ -84,5 +94,17 @@ Rama: main (repositorio nuevo, sin commits) · Entrega: ask-on-risk · Tests: `c
 - L13 (2027-01-02, usuario): "si la nueva app es lo de session". Autoriza quitar la instalación de la bóveda: comando, acceso directo, icono, inicio automático y extensión de Pi. Hecho; el archivo de contraseñas se conserva.
 - L14 (2027-01-02, usuario): "borra todo lo de antes de hacer lo de sesions porfavor todo". Hecho: los datos de la bóveda y el historial de git anterior (44 commits, ramas y etiquetas) están en la papelera del sistema. El repositorio empieza de nuevo, en `main` y sin commits; la etiqueta `v1.2.0` ya no existe.
 - L15 (2027-01-02, usuario): "si porfavor ahora el repo trata sobre lo de sesions pi". Autoriza borrar del llavero las tres claves de la bóveda. Hecho.
+- L16 (2027-01-02, usuario): "ahora lo de compactar que sea en la misma sesion para no estar cambiando sesiones una tras otra y cuando vuelva a esa sesion siga trabajando de la misma manera por eso estamos haciendo esto revisa".
+- T16, prueba con Pi real y un modelo falso: compactar, cerrar y reabrir deja un solo archivo y el mismo id; los mensajes que recibe el modelo son idénticos a los de antes, con el resumen incluido, más el nuevo.
+- L17 (2027-01-02, usuario): "ahora editaremos las sesion primero poder cambiar de nombre a la sesion , revisa si afecta en algo sino que solo cambies el nombre tambien eso de listo mejoralo que se vea mejor que tengamos datos de lo que estamos gastando y consuminedo que sea tipo claude web en voz no le pongas vos solo el texto que escribimos no le pongas la estrellita en razonamiento que quede sin icono y no pongas asistente ponle Agente , [Image #16] tambien arreglemos esto para que se vea mejor que se actualize con el titulo y tambien y no lo reggresa osea no se dobla como un menu corrige eso porfavor".
+- T17, pruebas: renombrar agrega una sola línea y deja idéntico lo anterior, con copias de sesiones reales (54 MB en 0,36 s), con la app y por RPC con Pi real. Las 345 sesiones ya están en formato v3, así que Pi no reescribe el archivo. Vistas revisadas en oscuro y claro.
+- La tarjeta no se plegaba porque la fila del chat abierto se dibujaba siempre. Ahora se pliega entera y un punto en el encabezado avisa que hay un chat abierto.
+- L18 (2027-01-02, usuario): "y aqui se se visualize si subo una foto oh una captura que se visualize la imagen porfavor y que pueda copiar y pegar capturas tambien para que mi agente las visualize , revisa que todo tenga animaciones en la sesion tambien , [Image #18] revisa la animacion al guardar los modelos porque worked como que se traba revisa el porque y ahi en yolo super yolo agrega ctf y box que ctf sea de un color y box sea verde okey , [Image #19] [Image #20] mira como que se queda arriba arregla eso porfavor , y coloca todo en agents y claude md , y que se pueda iniciar en mi barra y colocale el logo que tenia porfavor el de night crwaler y que pueda lanzarlo como aplicaion desde mi pc , despues documenta todo okey todo de el diseño de donde saca animaciones y todo sobre el proyecto".
+- T18, causa del salto: la columna ponía 8 puntos de separación alrededor del panel de modos mientras existía, y se iban de golpe al final de la animación. El test falla con el código anterior (8,17 puntos en un cuadro) y pasa con el nuevo.
+- T18, CTF y Box: son las extensiones del usuario en Pi. Probadas con Pi real y los argumentos de la app, sin gastar tokens: activan Super Yolo y al apagarse restauran lo anterior.
+- T18, comprobado: imágenes y panel en oscuro y claro en la ventana real; guion de pegado con un portapapeles simulado; la app abre desde su `.desktop` con el PATH mínimo. Sin comprobar: Ctrl+V con el portapapeles real y un envío con imagen a un modelo.
+- T18, barra: `ribon` solo muestra texto, no tiene lanzadores. El acceso queda en `applaunch` (Mod+D), que lee la lista al arrancar: hay que reiniciarlo una vez.
+- L19 (2027-01-02, usuario): "si y la app se llama nghtcrawler". El "si" autoriza reiniciar applaunch. La carpeta de datos sigue siendo `~/.local/share/sesiones-pi/` para no mover lo guardado.
+- L20 (2027-01-02, usuario): "okey velve a leer agents md y claude md teninendo eso en cuenta primero arregla esto pushea todo y mergea todo que este dentro del repo el readme manten el logo y el nghtceawler okey pero el texto de abajo cambialo que se mantenga minimalista entiendes okey revisalo y mejoralo que este todo pusheado , no hagas ningun cambio de diseño ninguno solo".
 - Copia en Engram: `odd/pi-escritorio/tasks`.
 - Siguiente: T3.
