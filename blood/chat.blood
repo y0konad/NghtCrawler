@@ -1,0 +1,430 @@
+/// Chat en vivo con Pi: estado de la conversación y protocolo de `pi --mode rpc`.
+///
+/// Este módulo no lanza procesos. Deja pedidos en `outbox` y `launch`, y `sessions.engine` los
+/// ejecuta; así el protocolo completo se puede probar sin Pi.
+namespace sessions.chat
+
+/// Así anuncia Gentle el modo vigente, por ejemplo `Permissions: SUPER-YOLO`.
+const MODE_PREFIX: str = "Permissions: "
+
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Todavía no se abrió ningún chat.
+    Off
+    Starting
+    Ready
+    Running
+    /// Pi no arrancó o se cerró.
+    Failed
+}
+
+/// Diálogo que Pi deja esperando una respuesta: permisos, preguntas de opciones o texto libre.
+pub struct Ask {
+    pub id: str
+    /// `select`, `confirm`, `input` o `editor`.
+    pub method: str
+    pub title: str
+    pub message: str
+    pub options: Vec<str>
+}
+
+/// Pedido para que el motor arranque Pi en `cwd`; `session` vacío empieza una sesión nueva.
+pub struct Launch {
+    pub cwd: str
+    pub session: str
+}
+
+pub struct Live {
+    pub phase: Phase = Phase.Off
+    pub cwd: str = ""
+    pub session: str = ""
+    pub title: str = ""
+    pub entries: Vec<sessions.model.Entry> = Vec.new<sessions.model.Entry>()
+    pub meta: sessions.model.ThreadMeta = sessions.model.ThreadMeta {}
+    /// Respuesta y razonamiento que todavía están llegando.
+    pub text: str = ""
+    pub thought: str = ""
+    /// Qué está haciendo Pi ahora: la herramienta en curso o una compactación.
+    pub activity: str = ""
+    pub notice: str = ""
+    pub error: str = ""
+    /// Modo de permisos que informó Gentle por última vez.
+    pub mode: str = ""
+    /// Modo pedido que Gentle todavía no confirmó.
+    pub want_mode: str = ""
+    /// Texto que no llegó a enviarse y debe volver al campo.
+    pub returned: str = ""
+    pub asks: Vec<Ask> = Vec.new<Ask>()
+    /// Mensajes enviados que Pi todavía no incorporó a la conversación.
+    pub pending: Vec<str> = Vec.new<str>()
+    /// Pedidos ya armados que esperan a que Pi termine de arrancar.
+    pub queued: Vec<str> = Vec.new<str>()
+    pub outbox: Vec<str> = Vec.new<str>()
+    pub launch: Option<Launch> = Option.None
+}
+
+pub fn is_busy(l: Live) -> bool {
+    l.phase == Phase.Starting || l.phase == Phase.Running
+}
+
+priv fn quoted(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+/// `images` son objetos de imagen ya armados, separados por comas; vacío si no hay.
+priv fn prompt_line(text: str, images: str) -> str {
+    let body = quoted(text)
+    let extra = if images.len > 0u64 { ",\"images\":[${images}]" } else { "" }
+    // `steer` solo cuenta si Pi ya está respondiendo; en reposo arranca una respuesta normal.
+    "{\"id\":\"mensaje\",\"type\":\"prompt\",\"message\":${body},\"streamingBehavior\":\"steer\"${extra}}"
+}
+
+/// Cambia el modo con el comando de Gentle: es inmediato aunque Pi esté respondiendo.
+priv fn mode_line(mode: str) -> str {
+    "{\"id\":\"modo\",\"type\":\"prompt\",\"message\":\"/gentle:mode ${mode}\"}"
+}
+
+/// Abre un chat y deja `text` esperando a que Pi termine de arrancar. Con `mode`, el mensaje no
+/// sale hasta que Gentle confirme ese modo de permisos.
+pub fn begin(mut l: Live, cwd: str, session: str, title: str, move entries: Vec<sessions.model.Entry>, move meta: sessions.model.ThreadMeta, text: str, images: str, mode: str) {
+    let pending = Vec.new<str>()
+    pending.push(text.clone())
+    let queued = Vec.new<str>()
+    queued.push(prompt_line(text, images))
+    let outbox = Vec.new<str>()
+    outbox.push("{\"id\":\"estado\",\"type\":\"get_state\"}")
+    l = Live {
+        phase: Phase.Starting
+        cwd: cwd.clone()
+        session: session.clone()
+        title: title.clone()
+        entries: move entries
+        meta: move meta
+        pending: move pending
+        queued: move queued
+        want_mode: mode.clone()
+        outbox: move outbox
+        launch: Option.Some(Launch { cwd: cwd.clone(), session: session.clone() })
+    }
+}
+
+pub fn send(mut l: Live, text: str, images: str) {
+    l.notice = ""
+    l.error = ""
+    l.pending.push(text.clone())
+    if l.phase == Phase.Ready || l.phase == Phase.Running {
+        l.outbox.push(prompt_line(text, images))
+    } else {
+        l.queued.push(prompt_line(text, images))
+    }
+}
+
+/// Pide otro modo de permisos. Mientras Pi arranca solo se anota: se aplica antes del mensaje.
+pub fn set_mode(mut l: Live, mode: str) {
+    l.want_mode = mode.clone()
+    if l.phase == Phase.Ready || l.phase == Phase.Running {
+        l.outbox.push(mode_line(mode))
+    }
+}
+
+/// Cambia el nivel de razonamiento del chat abierto, desde la próxima respuesta.
+pub fn set_effort(mut l: Live, effort: str) {
+    if l.phase == Phase.Starting || l.phase == Phase.Ready || l.phase == Phase.Running {
+        l.outbox.push("{\"type\":\"set_thinking_level\",\"level\":\"${effort}\"}")
+        l.meta.thinking = effort.clone()
+    }
+}
+
+/// Aparta lo que no llegó a enviarse para devolverlo al campo.
+priv fn give_back(mut l: Live) {
+    l.returned = std.text.join(l.pending, "\n\n")
+    l.pending = Vec.new<str>()
+    l.queued = Vec.new<str>()
+}
+
+/// Detiene la respuesta en curso. Los diálogos abiertos se cancelan: Pi los espera para frenar.
+pub fn abort(mut l: Live) {
+    if l.phase == Phase.Starting {
+        // Todavía no se envió nada: el mensaje vuelve al campo.
+        give_back(mut l)
+        return
+    }
+    while l.asks.len() > 0u64 {
+        let id = l.asks[0u64].id.clone()
+        cancel(mut l, id)
+    }
+    l.outbox.push("{\"type\":\"abort\"}")
+    l.activity = "Deteniendo"
+}
+
+priv fn drop_ask(mut l: Live, id: str) -> bool {
+    let kept = Vec.new<Ask>()
+    let found = false
+    for a in l.asks {
+        if a.id == id {
+            found = true
+        } else {
+            kept.push(a.clone())
+        }
+    }
+    l.asks = move kept
+    found
+}
+
+pub fn answer_value(mut l: Live, id: str, value: str) {
+    if drop_ask(mut l, id) {
+        let qid = quoted(id)
+        let body = quoted(value)
+        l.outbox.push("{\"type\":\"extension_ui_response\",\"id\":${qid},\"value\":${body}}")
+    }
+}
+
+pub fn answer_confirm(mut l: Live, id: str, yes: bool) {
+    if drop_ask(mut l, id) {
+        let qid = quoted(id)
+        let body = if yes { "true" } else { "false" }
+        l.outbox.push("{\"type\":\"extension_ui_response\",\"id\":${qid},\"confirmed\":${body}}")
+    }
+}
+
+pub fn cancel(mut l: Live, id: str) {
+    if drop_ask(mut l, id) {
+        let qid = quoted(id)
+        l.outbox.push("{\"type\":\"extension_ui_response\",\"id\":${qid},\"cancelled\":true}")
+    }
+}
+
+priv fn drop_pending(mut l: Live) {
+    let kept = Vec.new<str>()
+    for i in 1..l.pending.len() {
+        kept.push(l.pending[i].clone())
+    }
+    l.pending = move kept
+}
+
+/// Conserva lo que alcanzó a llegar cuando la respuesta se corta sin mensaje final.
+priv fn keep_partial(mut l: Live) {
+    if l.thought.trim().len > 0u64 {
+        l.entries.push(sessions.model.Entry { kind: .Thinking, label: "RAZONAMIENTO", text: l.thought.clone() })
+    }
+    if l.text.trim().len > 0u64 {
+        l.entries.push(sessions.model.Entry { kind: .Assistant, label: "ASISTENTE", text: l.text.clone() })
+    }
+    l.thought = ""
+    l.text = ""
+}
+
+/// Pi no arrancó o terminó: el chat queda legible y el próximo envío lo vuelve a abrir.
+pub fn ended(mut l: Live, detail: str) {
+    keep_partial(mut l)
+    if l.phase == Phase.Starting {
+        give_back(mut l)
+    }
+    l.phase = Phase.Failed
+    l.activity = ""
+    l.asks = Vec.new<Ask>()
+    l.outbox = Vec.new<str>()
+    l.queued = Vec.new<str>()
+    l.want_mode = ""
+    let clean = sessions.model.clean(detail, 400u64)
+    l.error = if clean.trim().len == 0u64 { "Pi se cerró." } else { "Pi se cerró: ${clean}" }
+}
+
+/// Procesa un registro JSONL de Pi. Los tipos desconocidos y las líneas rotas se ignoran.
+pub fn feed(mut l: Live, line: str) {
+    let _ = try {
+        feed_line(mut l, line)?
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn feed_line(mut l: Live, line: str) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes)
+    let ty = c.str_or("type", "")?
+    if ty == "message_update" {
+        feed_delta(mut l, c)?
+    } else if ty == "response" {
+        feed_response(mut l, c)?
+    } else if ty == "extension_ui_request" {
+        feed_ui(mut l, c)?
+    } else if ty == "agent_start" {
+        l.phase = Phase.Running
+        l.activity = ""
+    } else if ty == "agent_settled" {
+        keep_partial(mut l)
+        l.phase = Phase.Ready
+        l.activity = ""
+        l.asks = Vec.new<Ask>()
+        l.pending = Vec.new<str>()
+    } else if ty == "message_end" {
+        feed_message(mut l, c)?
+    } else if ty == "tool_execution_start" {
+        let tool = c.str_or("toolName", "herramienta")?
+        l.activity = "Usando ${tool}"
+    } else if ty == "tool_execution_end" {
+        l.activity = ""
+    } else if ty == "compaction_start" {
+        l.activity = "Compactando el contexto"
+    } else if ty == "compaction_end" {
+        l.activity = ""
+        sessions.parse.append_compaction(c, mut l.entries, mut l.meta)?
+    } else if ty == "auto_retry_start" {
+        let detail = c.str_or("errorMessage", "")?
+        l.notice = sessions.model.clean("Reintentando: ${detail}", 200u64)
+    } else if ty == "auto_retry_end" {
+        l.notice = ""
+    } else if ty == "session_info_changed" {
+        let name = c.str_or("name", "")?
+        if name.trim().len > 0u64 {
+            l.title = sessions.model.short_title(name)
+        }
+    } else if ty == "thinking_level_changed" {
+        l.meta.thinking = c.str_or("level", "")?
+    } else if ty == "extension_error" {
+        let detail = c.str_or("error", "")?
+        l.notice = sessions.model.clean("Falló una extensión: ${detail}", 200u64)
+    }
+}
+
+priv fn feed_delta(mut l: Live, c: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(ev) = c.opt_field("assistantMessageEvent")? else { return }
+    let kind = ev.str_or("type", "")?
+    if kind == "text_delta" {
+        l.text.push(ev.str_or("delta", "")?)
+    } else if kind == "thinking_delta" {
+        l.thought.push(ev.str_or("delta", "")?)
+    } else if kind == "toolcall_start" {
+        let tool = ev.str_or("toolName", "herramienta")?
+        l.activity = "Preparando ${tool}"
+    }
+}
+
+priv fn feed_message(mut l: Live, c: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(msg) = c.opt_field("message")? else { return }
+    let role = msg.str_or("role", "")?
+    if role == "user" {
+        drop_pending(mut l)
+    } else if role == "assistant" {
+        // El mensaje final reemplaza a lo que se armó con los fragmentos.
+        l.text = ""
+        l.thought = ""
+    }
+    sessions.parse.append_live_message(c, mut l.entries, mut l.meta)?
+}
+
+priv fn feed_response(mut l: Live, c: std.json.Cursor) fails { std.json.Bad } {
+    let command = c.str_or("command", "")?
+    let failure = c.str_or("error", "")?
+    if c.str_or("id", "")? == "modo" {
+        mode_answered(mut l, failure)
+        return
+    }
+    if failure.len > 0u64 {
+        l.error = sessions.model.clean(failure, 400u64)
+        if command == "prompt" {
+            drop_pending(mut l)
+        }
+        return
+    }
+    let .Some(data) = c.opt_field("data")? else { return }
+    if command == "get_state" {
+        let file = data.str_or("sessionFile", "")?
+        if file.len > 0u64 {
+            l.session = file
+        }
+        l.meta.thinking = data.str_or("thinkingLevel", "")?
+        match data.opt_field("model")? {
+            .Some(model) => { l.meta.model = model.str_or("id", "")? }
+            .None => ()
+        }
+        if l.phase == Phase.Starting {
+            if l.want_mode.len > 0u64 {
+                l.outbox.push(mode_line(l.want_mode))
+            } else {
+                release(mut l)
+            }
+        }
+    } else if command == "prompt" {
+        // Un comando de extensión se resuelve solo y no deja mensaje en la conversación.
+        if data.str_or("disposition", "")? == "handled" {
+            drop_pending(mut l)
+        }
+    }
+}
+
+/// Pi está listo: salen los mensajes que esperaban.
+priv fn release(mut l: Live) {
+    l.phase = Phase.Ready
+    for line in l.queued {
+        l.outbox.push(line.clone())
+    }
+    l.queued = Vec.new<str>()
+}
+
+/// Gentle terminó de procesar el cambio de modo; el modo vigente ya llegó en `gentle:mode`.
+priv fn mode_answered(mut l: Live, failure: str) {
+    if l.want_mode.len == 0u64 {
+        return
+    }
+    let done = failure.len == 0u64 && l.mode == l.want_mode
+    let wanted = l.want_mode.clone()
+    if done {
+        l.want_mode = ""
+        if l.phase == Phase.Starting {
+            release(mut l)
+        }
+        return
+    }
+    if failure.len == 0u64 && l.phase != Phase.Starting {
+        // Dos cambios seguidos: esta respuesta es del primero y falta la del último.
+        for line in l.outbox {
+            if line == mode_line(wanted) {
+                return
+            }
+        }
+    }
+    l.want_mode = ""
+    l.error = "No se pudo activar el modo ${wanted}."
+    if l.phase == Phase.Starting {
+        // Sin el modo pedido no se envía nada: Pi podría actuar con permisos que no se eligieron.
+        l.error.push(" El mensaje no se envió.")
+        give_back(mut l)
+        l.phase = Phase.Ready
+    }
+}
+
+priv fn feed_ui(mut l: Live, c: std.json.Cursor) fails { std.json.Bad } {
+    let method = c.str_or("method", "")?
+    if method == "select" || method == "confirm" || method == "input" || method == "editor" {
+        let options = Vec.new<str>()
+        match c.opt_field("options")? {
+            .Some(list) => {
+                let it = list
+                loop {
+                    match it.next_elem()? {
+                        .None => break,
+                        .Some(elem) => options.push(elem.as_str()?),
+                    }
+                }
+            }
+            .None => ()
+        }
+        l.asks.push(Ask {
+            id: c.str_or("id", "")?
+            method: method.clone()
+            title: c.str_or("title", "")?
+            message: c.str_or("message", "")?
+            options: move options
+        })
+    } else if method == "notify" {
+        l.notice = sessions.model.clean(c.str_or("message", "")?, 300u64)
+    } else if method == "setStatus" {
+        if c.str_or("statusKey", "")? == "gentle:mode" {
+            let text = c.str_or("statusText", "")?
+            if text.starts_with(MODE_PREFIX) {
+                l.mode = sessions.model.fold(text[MODE_PREFIX.len..text.len].clone())
+            }
+        }
+    }
+}

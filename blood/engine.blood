@@ -1,0 +1,274 @@
+/// Motor: mantiene vivo un `pi --mode rpc` y habla con él por líneas JSON, sin bloquear la ventana.
+///
+/// Pi corre con la configuración del usuario, así que trae Gentle AI completo. El recorte de
+/// herramientas es propio de la app y vive en `pi/perfil.json`; `~/.pi/agent` no se modifica.
+namespace sessions.engine
+
+const DESKTOP_RPC: str = ".pi/agent/npm/node_modules/gentle-pi/extensions/gentle-desktop-rpc.ts"
+const CLOSE_GRACE_NS: u64 = 3000000000u64
+/// Lecturas por vuelta: alcanza para vaciar el pipe sin congelar la ventana en una ráfaga.
+const MAX_READS: u64 = 64u64
+
+pub linear struct Engine {
+    priv child: Option<std.sys.IoChild>
+    priv buf: std.bytes.Bytes
+}
+
+pub struct Polled {
+    pub lines: Vec<str>
+    pub ended: bool = false
+    pub detail: str = ""
+}
+
+pub fn Engine.new() -> Engine {
+    Engine { child: Option.None, buf: std.bytes.Bytes.new() }
+}
+
+priv fn parent_dir(path: str) -> str {
+    let cut = 0u64
+    for i in 0..path.len {
+        if path.byte(i) == 47u8 {
+            cut = i
+        }
+    }
+    path[0u64..cut].clone()
+}
+
+/// Carpeta `pi/` junto al código: el binario vive en `build/`.
+priv fn profile_dir() -> str needs { std.sys.Process } {
+    beside_build("pi")
+}
+
+/// Foto del usuario: 64x64 píxeles RGBA sin cabecera.
+pub fn avatar_file() -> str needs { std.sys.Process } {
+    beside_build("recursos/perfil.rgba")
+}
+
+/// Ruta dentro de la carpeta que contiene a `build/`, donde está el binario.
+priv fn beside_build(name: str) -> str needs { std.sys.Process } {
+    let exe: str = std.sys.Process.self_path() ?? ""
+    sessions.model.join_path(parent_dir(parent_dir(exe)), name)
+}
+
+/// Modelo con el que la app arranca a Pi; vacío usa el de Pi.
+pub fn model_of(json: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(std.bytes.of_str(json)).str_or("modelo", "")?
+}
+
+/// Tokens de contexto con los que se compacta; 0 usa el límite de Pi. Lo aplica `perfil.ts`.
+pub fn context_limit(json: str) -> u64 fails { std.json.Bad } {
+    let .Some(value) = std.json.Cursor.new(std.bytes.of_str(json)).opt_field("limite_contexto")? else { return 0u64 }
+    value.as_u64()?
+}
+
+/// Perfil de la app, o vacío si no se pudo leer.
+pub fn profile_json() -> str needs { std.sys.Process, std.sys.Fs } {
+    std.sys.Fs.read_text(sessions.model.join_path(profile_dir(), "perfil.json")) ?? ""
+}
+
+/// Herramientas desactivadas según `perfil.json`, separadas por comas.
+pub fn disabled_tools(json: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes)
+    let out = ""
+    let .Some(list) = c.opt_field("herramientas_desactivadas")? else { return out }
+    let it = list
+    loop {
+        match it.next_elem()? {
+            .None => break,
+            .Some(elem) => {
+                if out.len > 0u64 {
+                    out.push(",")
+                }
+                out.push(elem.as_str()?)
+            }
+        }
+    }
+    out
+}
+
+/// Argumentos con los que se lanza Pi.
+pub fn pi_args(home: str, profile: str, disabled: str, session: str, model: str, effort: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    // `env` agrega estas variables sin perder el entorno heredado.
+    args.push("GENTLE_SHELL_INTERACTIVE_HOST=1")
+    args.push("GENTLE_DESIGN_OPEN_BROWSER=0")
+    // Gentle avisa que conviene delegar al 90 % de la ventana, justo antes de compactar. Sin
+    // esto dependería de la terminal desde la que se abrió la app: su valor propio es 15 %.
+    args.push("GENTLE_PI_CONTEXT_BACKSTOP_FRACTION=0.9")
+    args.push("GENTLE_PI_CONTEXT_BACKSTOP_TOKENS=380000")
+    args.push("pi")
+    args.push("--mode")
+    args.push("rpc")
+    args.push("--extension")
+    args.push(sessions.model.join_path(home, DESKTOP_RPC))
+    args.push("--extension")
+    args.push(sessions.model.join_path(profile, "perfil.ts"))
+    if disabled.len > 0u64 {
+        args.push("--exclude-tools")
+        args.push(disabled.clone())
+    }
+    // Valen solo para este proceso: la configuración de Pi no cambia.
+    if model.len > 0u64 {
+        args.push("--model")
+        args.push(model.clone())
+    }
+    args.push("--thinking")
+    args.push(effort.clone())
+    if session.len > 0u64 {
+        args.push("--session")
+        args.push(session.clone())
+    }
+    args
+}
+
+priv fn keep(mut e: Engine, move child: std.sys.IoChild) needs { std.sys.Process } {
+    match std.mem.replace<Option<std.sys.IoChild>>(mut e.child, Option.Some(move child)) {
+        .Some(old) => std.sys.IoChild.abort(move old)
+        .None => ()
+    }
+}
+
+/// Arranca Pi y reemplaza al anterior. Devuelve el motivo si no se pudo, o "" si salió bien.
+pub fn Engine.start(mut e: Engine, launch: sessions.chat.Launch, home: str, effort: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    e.stop()
+    let profile = profile_dir()
+    let path = sessions.model.join_path(profile, "perfil.json")
+    let json: str = std.sys.Fs.read_text(path) ?? ""
+    // Sin perfil no se arranca: sería correr Pi con herramientas que el usuario desactivó.
+    if json.len == 0u64 {
+        return "falta el perfil de la app en ${path}"
+    }
+    let disabled: str = try { disabled_tools(json)? } catch { std.json.Bad { .. } => return "el perfil de la app no es JSON válido: ${path}" }
+    let model: str = try { model_of(json)? } catch { std.json.Bad { .. } => "" }
+    let cmd = std.sys.command("env")
+    cmd.args = pi_args(home, profile, disabled, launch.session, model, effort)
+    cmd.cwd = launch.cwd.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: false
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { path: at, .. } => return "no se pudo ejecutar ${at} en ${launch.cwd}" }
+    keep(mut e, move child)
+    ""
+}
+
+pub fn Engine.running(e: Engine) -> bool {
+    e.child is .Some(_)
+}
+
+/// Arranca un proceso auxiliar que responde por líneas. `false` si no se pudo ejecutar.
+pub fn Engine.run(mut e: Engine, program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    e.stop()
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return false }
+    keep(mut e, move child)
+    true
+}
+
+/// Arranca el contador de tokens: es este mismo programa con `--uso`.
+pub fn Engine.run_usage(mut e: Engine, home: str) -> bool needs { std.sys.Process } {
+    let exe: str = std.sys.Process.self_path() ?? ""
+    let args = Vec.new<str>()
+    args.push("--uso")
+    args.push(home.clone())
+    exe.len > 0u64 && e.run(exe, move args)
+}
+
+/// Envía una línea JSON. `false` si Pi no está corriendo o cerró la entrada.
+pub fn Engine.send(mut e: Engine, line: str) -> bool needs { std.sys.Process } {
+    match std.mem.replace<Option<std.sys.IoChild>>(mut e.child, Option.None) {
+        .Some(child) => {
+            let framed = "${line}\n"
+            let sent: bool = try {
+                child.write_all(std.bytes.of_str(framed))?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            keep(mut e, move child)
+            sent
+        }
+        .None => false
+    }
+}
+
+/// Lee lo que haya llegado, sin esperar, y lo devuelve separado en líneas completas.
+pub fn Engine.poll(mut e: Engine) -> Polled needs { std.sys.Process } {
+    let out = Polled { lines: Vec.new<str>() }
+    match std.mem.replace<Option<std.sys.IoChild>>(mut e.child, Option.None) {
+        .Some(child) => {
+            let reads = 0u64
+            while reads < MAX_READS {
+                reads += 1u64
+                let n: i64 = try { child.read_stdout_within(mut e.buf, 0u64)?.to_i64() } catch {
+                    std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.TimedOut { -1i64 } else { 0i64 }
+                }
+                if n < 0i64 {
+                    break
+                }
+                if n == 0i64 {
+                    out.ended = true
+                    break
+                }
+            }
+            if out.ended {
+                let err = std.bytes.Bytes.new()
+                let _ = try { child.read_stderr_within(mut err, 200000000u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                out.detail = std.text.from_utf8_lossy(err.view_of())
+            }
+            keep(mut e, move child)
+        }
+        .None => ()
+    }
+    take_lines(mut e.buf, mut out.lines)
+    if out.ended {
+        e.stop()
+    }
+    out
+}
+
+/// Saca de `buf` las líneas terminadas en LF; lo incompleto queda para la próxima lectura.
+pub fn take_lines(mut buf: std.bytes.Bytes, mut lines: Vec<str>) {
+    let at = 0u64
+    let total = buf.len()
+    while at < total {
+        let end = std.bytes.find_byte(buf.view_of(), at, total, 10u8)
+        if end >= total {
+            break
+        }
+        if end > at {
+            lines.push(std.text.from_utf8_lossy(buf.view_range(at, end)))
+        }
+        at = end + 1u64
+    }
+    if at > 0u64 {
+        buf.consume(at)
+    }
+}
+
+/// Cierra Pi con orden (fin de entrada) y, si no termina a tiempo, corta su grupo de procesos.
+pub fn Engine.stop(mut e: Engine) needs { std.sys.Process } {
+    let prev = std.mem.replace<Option<std.sys.IoChild>>(mut e.child, Option.None)
+    e.buf.clear()
+    match move prev {
+        .Some(child) => {
+            child.close_stdin()
+            let _ = try { child.wait_within(CLOSE_GRACE_NS)? is .Some(_) } catch { std.sys.IoError { .. } => false }
+            std.sys.IoChild.abort(move child)
+        }
+        .None => ()
+    }
+}
+
+pub fn Engine.close(move e: Engine) needs { std.sys.Process } {
+    e.stop()
+    let Engine { child, buf: _ } = move e
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c)
+        .None => ()
+    }
+}

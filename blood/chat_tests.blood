@@ -1,0 +1,236 @@
+/// Tests del protocolo del chat y del armado del motor, sin lanzar Pi.
+namespace sessions.chat_tests
+
+priv fn started() -> sessions.chat.Live {
+    let l = sessions.chat.Live {}
+    sessions.chat.begin(mut l, "/p", "", "Título", Vec.new<sessions.model.Entry>(), sessions.model.ThreadMeta {}, "hola \"vos\"", "", "")
+    sessions.chat.feed(mut l, r#"{"id":"estado","type":"response","command":"get_state","success":true,"data":{"model":{"id":"m"},"thinkingLevel":"high","sessionFile":"/s/a.jsonl"}}"#)
+    l
+}
+
+test "el mensaje espera a que Pi arranque y se envía escapado" {
+    let l = sessions.chat.Live {}
+    sessions.chat.begin(mut l, "/p", "/s/vieja.jsonl", "Título", Vec.new<sessions.model.Entry>(), sessions.model.ThreadMeta {}, "uno", "", "")
+    assert l.outbox.len() == 1u64
+    assert l.outbox[0] == "{\"id\":\"estado\",\"type\":\"get_state\"}"
+    sessions.chat.send(mut l, "dos\nlíneas", "")
+    assert l.outbox.len() == 1u64
+    assert l.pending.len() == 2u64
+    sessions.chat.feed(mut l, r#"{"type":"response","command":"get_state","success":true,"data":{"model":null,"sessionFile":"/s/vieja.jsonl"}}"#)
+    assert l.phase == sessions.chat.Phase.Ready
+    assert l.outbox.len() == 3u64
+    assert l.outbox[1] == "{\"id\":\"mensaje\",\"type\":\"prompt\",\"message\":\"uno\",\"streamingBehavior\":\"steer\"}"
+    assert l.outbox[2] == "{\"id\":\"mensaje\",\"type\":\"prompt\",\"message\":\"dos\\nlíneas\",\"streamingBehavior\":\"steer\"}"
+}
+
+test "una respuesta completa reemplaza a los fragmentos y deja el chat listo" {
+    let l = started()
+    assert l.outbox[1] == "{\"id\":\"mensaje\",\"type\":\"prompt\",\"message\":\"hola \\\"vos\\\"\",\"streamingBehavior\":\"steer\"}"
+    sessions.chat.feed(mut l, r#"{"type":"agent_start"}"#)
+    sessions.chat.feed(mut l, r#"{"type":"message_end","message":{"role":"system","content":"","sections":{}}}"#)
+    sessions.chat.feed(mut l, r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"hola"}]}}"#)
+    sessions.chat.feed(mut l, r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"pienso"}}"#)
+    sessions.chat.feed(mut l, r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"list"}}"#)
+    assert l.thought == "pienso"
+    assert l.text == "list"
+    sessions.chat.feed(mut l, r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"pienso"},{"type":"text","text":"listo"}],"usage":{"output":3,"totalTokens":26380,"cost":{"total":0.0032}},"stopReason":"stop"}}"#)
+    sessions.chat.feed(mut l, r#"{"type":"agent_settled","aborted":false}"#)
+    assert l.phase == sessions.chat.Phase.Ready
+    assert l.text == ""
+    assert l.entries.len() == 3u64
+    assert l.entries[2].text == "listo"
+    assert l.meta.context_tokens == 26380u64
+    assert l.meta.cost_micros == 3200u64
+}
+
+test "las herramientas y la compactación se informan mientras corren" {
+    let l = started()
+    sessions.chat.feed(mut l, r#"{"type":"tool_execution_start","toolCallId":"c","toolName":"bash","args":{"command":"ls"}}"#)
+    assert l.activity == "Usando bash"
+    sessions.chat.feed(mut l, r#"{"type":"tool_execution_end","toolCallId":"c","toolName":"bash","result":{},"isError":false}"#)
+    assert l.activity == ""
+    sessions.chat.feed(mut l, r#"{"type":"compaction_start","reason":"threshold"}"#)
+    assert l.activity == "Compactando el contexto"
+    sessions.chat.feed(mut l, r#"{"type":"compaction_end","reason":"threshold","result":{"summary":"lo anterior","tokensBefore":150000},"aborted":false}"#)
+    assert l.activity == ""
+    assert l.entries.len() == 1u64
+    assert l.entries[0].text == "lo anterior"
+    assert l.meta.compactions == 1u64
+    sessions.chat.feed(mut l, r#"{"type":"compaction_end","reason":"manual","aborted":true}"#)
+    assert l.entries.len() == 1u64
+}
+
+test "los diálogos se responden una sola vez y detener los cancela" {
+    let l = started()
+    sessions.chat.feed(mut l, r#"{"type":"extension_ui_request","id":"a","method":"confirm","title":"¿Borrar?","message":"Detalle"}"#)
+    sessions.chat.feed(mut l, r#"{"type":"extension_ui_request","id":"b","method":"input","title":"Nombre"}"#)
+    sessions.chat.feed(mut l, r#"{"type":"extension_ui_request","id":"c","method":"setWidget","widgetKey":"x"}"#)
+    assert l.asks.len() == 2u64
+    sessions.chat.answer_confirm(mut l, "a", false)
+    let n = l.outbox.len()
+    assert l.outbox[n - 1u64] == "{\"type\":\"extension_ui_response\",\"id\":\"a\",\"confirmed\":false}"
+    sessions.chat.answer_confirm(mut l, "a", true)
+    assert l.outbox.len() == n
+    sessions.chat.abort(mut l)
+    assert l.asks.len() == 0u64
+    assert l.outbox[n] == "{\"type\":\"extension_ui_response\",\"id\":\"b\",\"cancelled\":true}"
+    assert l.outbox[n + 1u64] == "{\"type\":\"abort\"}"
+}
+
+test "errores, líneas rotas y cierre inesperado no pierden lo que ya llegó" {
+    let l = started()
+    sessions.chat.feed(mut l, "{rota")
+    sessions.chat.feed(mut l, r#"{"type":"algo_nuevo","x":1}"#)
+    sessions.chat.feed(mut l, r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":7}}"#)
+    sessions.chat.feed(mut l, r#"{"type":"response","command":"prompt","success":false,"error":"sin clave"}"#)
+    assert l.error == "sin clave"
+    assert l.pending.len() == 0u64
+    sessions.chat.feed(mut l, r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"a medias"}}"#)
+    sessions.chat.ended(mut l, "falló\nnode")
+    assert l.phase == sessions.chat.Phase.Failed
+    assert l.error == "Pi se cerró: falló node"
+    assert l.entries.len() == 1u64
+    assert l.entries[0].text == "a medias"
+}
+
+test "un comando de extensión no deja el mensaje pendiente" {
+    let l = started()
+    assert l.pending.len() == 1u64
+    sessions.chat.feed(mut l, r#"{"id":"mensaje","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}"#)
+    assert l.pending.len() == 1u64
+    sessions.chat.feed(mut l, r#"{"id":"mensaje","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#)
+    assert l.pending.len() == 0u64
+}
+
+test "take_lines corta solo en LF y guarda lo incompleto" {
+    let buf = std.bytes.Bytes.new()
+    let lines = Vec.new<str>()
+    buf.push_str("{\"a\":1}\n\n{\"b\":\"x\u{2028}y\"}\n{\"c\"")
+    sessions.engine.take_lines(mut buf, mut lines)
+    assert lines.len() == 2u64
+    assert lines[1] == "{\"b\":\"x\u{2028}y\"}"
+    buf.push_str(":3}\n")
+    sessions.engine.take_lines(mut buf, mut lines)
+    assert lines.len() == 3u64
+    assert lines[2] == "{\"c\":3}"
+    assert buf.len() == 0u64
+}
+
+test "el perfil define qué herramientas se apagan y los argumentos de Pi" {
+    let off: str = sessions.engine.disabled_tools(r#"{"herramientas_desactivadas":["gentle_design","gentle_guide"],"skills_desactivadas":[]}"#)?
+    assert off == "gentle_design,gentle_guide"
+    let args = std.text.join(sessions.engine.pi_args("/h", "/app/pi", off, "/s/a.jsonl", "river/m", "high"), " ")
+    assert args == "GENTLE_SHELL_INTERACTIVE_HOST=1 GENTLE_DESIGN_OPEN_BROWSER=0 GENTLE_PI_CONTEXT_BACKSTOP_FRACTION=0.9 GENTLE_PI_CONTEXT_BACKSTOP_TOKENS=380000 pi --mode rpc --extension /h/.pi/agent/npm/node_modules/gentle-pi/extensions/gentle-desktop-rpc.ts --extension /app/pi/perfil.ts --exclude-tools gentle_design,gentle_guide --model river/m --thinking high --session /s/a.jsonl"
+    let plain = std.text.join(sessions.engine.pi_args("/h", "/app/pi", "", "", "", "low"), " ")
+    assert !plain.contains("--exclude-tools")
+    assert !plain.contains("--session")
+}
+
+test "el perfil define cuándo se compacta el contexto" {
+    let limit: u64 = sessions.engine.context_limit(r#"{"limite_contexto":250000}"#)?
+    assert limit == 250000u64
+    let none: u64 = sessions.engine.context_limit("{}")?
+    assert none == 0u64
+}
+
+test "detener mientras Pi arranca cancela el mensaje que esperaba" {
+    let l = sessions.chat.Live {}
+    sessions.chat.begin(mut l, "/p", "", "Título", Vec.new<sessions.model.Entry>(), sessions.model.ThreadMeta {}, "uno", "", "")
+    sessions.chat.abort(mut l)
+    assert l.pending.len() == 0u64
+    assert l.returned == "uno"
+    sessions.chat.feed(mut l, r#"{"type":"response","command":"get_state","success":true,"data":{"sessionFile":"/s/a.jsonl"}}"#)
+    assert l.phase == sessions.chat.Phase.Ready
+    assert l.activity == ""
+    assert l.outbox.len() == 1u64
+}
+
+test "al terminar no quedan mensajes en cola en pantalla" {
+    let l = started()
+    sessions.chat.feed(mut l, r#"{"type":"agent_start"}"#)
+    sessions.chat.send(mut l, "otra cosa", "")
+    assert l.pending.len() == 2u64
+    sessions.chat.abort(mut l)
+    assert l.activity == "Deteniendo"
+    sessions.chat.feed(mut l, r#"{"type":"agent_settled","aborted":true}"#)
+    assert l.pending.len() == 0u64
+    assert l.phase == sessions.chat.Phase.Ready
+}
+
+const READY: str = r#"{"id":"estado","type":"response","command":"get_state","success":true,"data":{"sessionFile":"/s/a.jsonl"}}"#
+const MODE_DONE: str = r#"{"id":"modo","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#
+
+priv fn status(mut l: sessions.chat.Live, mode: str) {
+    sessions.chat.feed(mut l, "{\"type\":\"extension_ui_request\",\"id\":\"s\",\"method\":\"setStatus\",\"statusKey\":\"gentle:mode\",\"statusText\":\"Permissions: ${mode}\"}")
+}
+
+test "con un modo elegido el mensaje sale recién cuando Gentle lo confirma" {
+    let l = sessions.chat.Live {}
+    sessions.chat.begin(mut l, "/p", "", "T", Vec.new<sessions.model.Entry>(), sessions.model.ThreadMeta {}, "hola", "", "super-yolo")
+    status(mut l, "NORMAL")
+    sessions.chat.feed(mut l, READY)
+    assert l.phase == sessions.chat.Phase.Starting
+    assert l.outbox.len() == 2u64
+    assert l.outbox[1] == "{\"id\":\"modo\",\"type\":\"prompt\",\"message\":\"/gentle:mode super-yolo\"}"
+    status(mut l, "SUPER-YOLO")
+    sessions.chat.feed(mut l, MODE_DONE)
+    assert l.mode == "super-yolo"
+    assert l.want_mode == ""
+    assert l.phase == sessions.chat.Phase.Ready
+    assert l.outbox.len() == 3u64
+    assert l.pending.len() == 1u64
+}
+
+test "si el modo no se activa, el mensaje no se envía y vuelve al campo" {
+    let l = sessions.chat.Live {}
+    sessions.chat.begin(mut l, "/p", "", "T", Vec.new<sessions.model.Entry>(), sessions.model.ThreadMeta {}, "hola", "", "normal")
+    status(mut l, "YOLO")
+    sessions.chat.feed(mut l, READY)
+    sessions.chat.feed(mut l, MODE_DONE)
+    assert l.outbox.len() == 2u64
+    assert l.pending.len() == 0u64
+    assert l.returned == "hola"
+    assert l.error == "No se pudo activar el modo normal. El mensaje no se envió."
+    assert l.mode == "yolo"
+}
+
+test "cambiar el modo con Pi respondiendo no toca los mensajes en espera" {
+    let l = started()
+    sessions.chat.feed(mut l, r#"{"type":"agent_start"}"#)
+    sessions.chat.set_mode(mut l, "yolo")
+    sessions.chat.set_mode(mut l, "auto")
+    status(mut l, "YOLO")
+    sessions.chat.feed(mut l, MODE_DONE)
+    assert l.want_mode == "auto"
+    assert l.error == ""
+    status(mut l, "AUTO")
+    sessions.chat.feed(mut l, MODE_DONE)
+    assert l.want_mode == ""
+    assert l.mode == "auto"
+    assert l.pending.len() == 1u64
+    assert l.phase == sessions.chat.Phase.Running
+}
+
+test "las imágenes viajan con el mensaje" {
+    let l = started()
+    sessions.chat.send(mut l, "mirá", r#"{"type":"image","data":"QQ==","mimeType":"image/png"}"#)
+    assert l.outbox[l.outbox.len() - 1u64] == r#"{"id":"mensaje","type":"prompt","message":"mirá","streamingBehavior":"steer","images":[{"type":"image","data":"QQ==","mimeType":"image/png"}]}"#
+}
+
+test "si Pi no llega a arrancar, todo lo escrito vuelve al campo" {
+    let l = sessions.chat.Live {}
+    sessions.chat.begin(mut l, "/p", "", "T", Vec.new<sessions.model.Entry>(), sessions.model.ThreadMeta {}, "uno", "", "yolo")
+    sessions.chat.send(mut l, "dos", "")
+    sessions.chat.ended(mut l, "falta el perfil")
+    assert l.phase == sessions.chat.Phase.Failed
+    assert l.returned == "uno\n\ndos"
+    assert l.pending.len() == 0u64
+}
+
+test "el perfil de la app fija el modelo" {
+    let model: str = sessions.engine.model_of(r#"{"modelo":"river/deepseek","herramientas_desactivadas":[]}"#)?
+    assert model == "river/deepseek"
+    let none: str = sessions.engine.model_of("{}")?
+    assert none == ""
+    assert !std.text.join(sessions.engine.pi_args("/h", "/p", "", "", none, "high"), " ").contains("--model")
+}
