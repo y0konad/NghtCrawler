@@ -1,0 +1,707 @@
+/// Lectura y parseo defensivo de transcripts JSONL de Pi.
+namespace sessions.parse
+
+pub const MAX_ENTRIES: u64 = 800u64
+const MORE_BYTES: u64 = 262144u64
+pub const MAX_TEXT_CHARS: u64 = 16000u64
+pub const MAX_TOOL_RESULT_CHARS: u64 = 600u64
+pub const MAX_TOOL_ARGS_CHARS: u64 = 120u64
+pub const MAX_TITLE_CHARS: u64 = 90u64
+const MAX_LABEL_CHARS: u64 = 200u64
+const MAX_HEAD_LINES: u64 = 500u64
+/// Pi escribe el nombre de la sesión poco después del primer intercambio.
+const NAME_GRACE_LINES: u64 = 16u64
+const MAX_HEAD_LINE_BYTES: u64 = 268435456u64
+const HEAD_BUFFER_BYTES: u64 = 8192u64
+
+priv fn collect_text(content: std.json.Cursor) -> str fails { std.json.Bad } {
+    match content.kind()? {
+        .Str => content.as_str()?,
+        .Array => {
+            let out = ""
+            let it = content
+            loop {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(elem) => {
+                        let ty = elem.str_or("type", "")?
+                        if ty == "text" {
+                            let t = elem.str_or("text", "")?
+                            if out.len > 0u64 {
+                                out.push("\n")
+                            }
+                            out.push(t)
+                        }
+                    }
+                }
+            }
+            out
+        }
+        _ => "",
+    }
+}
+
+priv fn first_text_part(content: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match content.kind()? {
+        .Str => {
+            let t = content.as_str()?
+            if t.trim().len > 0u64 { Option.Some(t) } else { Option.None }
+        }
+        .Array => {
+            let found: Option<str> = Option.None
+            let it = content
+            loop {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(elem) => {
+                        let ty = elem.str_or("type", "")?
+                        if ty == "text" {
+                            let t = elem.str_or("text", "")?
+                            if t.trim().len > 0u64 {
+                                found = Option.Some(t)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            found
+        }
+        _ => Option.None,
+    }
+}
+
+/// Campo de texto opcional: ausente, nulo o de otro tipo equivale a vacío.
+priv fn safe_str(c: std.json.Cursor, key: str) -> str {
+    let r: str = try { c.str_or(key, "")? } catch { std.json.Bad { .. } => "" }
+    r
+}
+
+/// Contador opcional: ausente o inválido equivale a cero.
+priv fn safe_u64(c: std.json.Cursor, key: str) -> u64 {
+    let r: Option<u64> = try { c.opt_u64(key)? } catch { std.json.Bad { .. } => Option.None }
+    match r {
+        .Some(n) => n
+        .None => 0u64
+    }
+}
+
+priv fn first_byte_is(c: std.json.Cursor, key: str, want: u8) -> bool fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(v) => {
+            let raw = v.raw()?
+            raw.len > 0u64 && raw[0u64] == want
+        }
+        .None => false
+    }
+}
+
+/// Compara el primer byte del valor crudo: `t` para `true`, `f` para `false`.
+priv fn safe_first_byte(c: std.json.Cursor, key: str, want: u8) -> bool {
+    let r: bool = try { first_byte_is(c, key, want)? } catch { std.json.Bad { .. } => false }
+    r
+}
+
+priv fn count_images_inner(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let .Some(content) = c.opt_field(key)? else { return 0u64 }
+    let n = 0u64
+    match content.kind()? {
+        .Array => {
+            let it = content
+            loop {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(elem) => {
+                        let ty = elem.str_or("type", "")?
+                        if ty == "image" || (ty.len == 0u64 && key == "images") {
+                            n += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+    n
+}
+
+priv fn count_images(c: std.json.Cursor, key: str) -> u64 {
+    let n: u64 = try { count_images_inner(c, key)? } catch { std.json.Bad { .. } => 0u64 }
+    n
+}
+
+priv fn count_detail_images(c: std.json.Cursor) -> u64 {
+    let n: u64 = try {
+        match c.opt_field("details")? {
+            .Some(details) => count_images(details, "images"),
+            .None => 0u64,
+        }
+    } catch { std.json.Bad { .. } => 0u64 }
+    n
+}
+
+priv fn read_usage(owner: std.json.Cursor, mut meta: sessions.model.ThreadMeta) -> u64 fails { std.json.Bad } {
+    let .Some(usage) = owner.opt_field("usage")? else { return 0u64 }
+    meta.output_tokens = sessions.model.add_capped(meta.output_tokens, safe_u64(usage, "output"))
+    let total = safe_u64(usage, "totalTokens")
+    let .Some(cost) = usage.opt_field("cost")? else { return total }
+    let .Some(amount) = cost.opt_field("total")? else { return total }
+    let raw = amount.raw()?
+    let limit = if raw.len > 40u64 { 40u64 } else { raw.len }
+    let micros = sessions.model.decimal_to_micros(std.text.from_utf8_lossy(raw[0u64..limit]))
+    meta.cost_micros = sessions.model.add_capped(meta.cost_micros, micros)
+    total
+}
+
+/// Suma salida y costo al acumulado y devuelve el total de tokens de esa llamada.
+priv fn add_usage(owner: std.json.Cursor, mut meta: sessions.model.ThreadMeta) -> u64 {
+    let total: u64 = try { read_usage(owner, mut meta)? } catch { std.json.Bad { .. } => 0u64 }
+    total
+}
+
+priv fn push_entry(mut out: Vec<sessions.model.Entry>, move kind: sessions.model.EntryKind, label: str, text: str, limit: u64) {
+    out.push(sessions.model.Entry {
+        kind: move kind
+        label: sessions.model.clean(label, MAX_LABEL_CHARS)
+        text: sessions.model.clean_text(text, limit)
+    })
+}
+
+priv fn push_event(mut out: Vec<sessions.model.Entry>, label: str) {
+    push_entry(mut out, sessions.model.EntryKind.Event, label, "", MAX_LABEL_CHARS)
+}
+
+priv fn tool_call_args(elem: std.json.Cursor) -> str fails { std.json.Bad } {
+    match elem.opt_field("arguments")? {
+        .Some(args) => {
+            let raw = args.raw()?
+            let limit = if raw.len > 480u64 { 480u64 } else { raw.len }
+            std.text.from_utf8_lossy(raw[0u64..limit])
+        }
+        .None => "",
+    }
+}
+
+priv fn append_assistant_parts(content: std.json.Cursor, mut out: Vec<sessions.model.Entry>) fails { std.json.Bad } {
+    match content.kind()? {
+        .Str => {
+            let t = content.as_str()?
+            if t.trim().len > 0u64 {
+                out.push(sessions.model.Entry {
+                    kind: .Assistant
+                    label: "ASISTENTE"
+                    text: sessions.model.clean_text(t, MAX_TEXT_CHARS)
+                })
+            }
+        }
+        .Array => {
+            let it = content
+            loop {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(elem) => {
+                        let ty = elem.str_or("type", "")?
+                        if ty == "text" {
+                            let t = elem.str_or("text", "")?
+                            if t.trim().len > 0u64 {
+                                out.push(sessions.model.Entry {
+                                    kind: .Assistant
+                                    label: "ASISTENTE"
+                                    text: sessions.model.clean_text(t, MAX_TEXT_CHARS)
+                                })
+                            }
+                        } else if ty == "thinking" {
+                            let t = elem.str_or("thinking", "")?
+                            if sessions.model.is_opaque(t) {
+                                out.push(sessions.model.Entry {
+                                    kind: .Thinking
+                                    label: "RAZONAMIENTO"
+                                    text: "Cifrado por el proveedor."
+                                })
+                            } else if t.trim().len > 0u64 {
+                                out.push(sessions.model.Entry {
+                                    kind: .Thinking
+                                    label: "RAZONAMIENTO"
+                                    text: sessions.model.clean_text(t, MAX_TEXT_CHARS)
+                                })
+                            }
+                        } else if ty == "toolCall" {
+                            let raw_name = elem.str_or("name", "")?
+                            let name = if raw_name.len == 0u64 { "herramienta" } else { raw_name.clone() }
+                            let args = sessions.model.clean(tool_call_args(elem)?, MAX_TOOL_ARGS_CHARS)
+                            out.push(sessions.model.Entry {
+                                kind: .Tools
+                                label: "HERRAMIENTA · ${name} · ${args}"
+                                text: ""
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Motivos de corte que Pi registra en la respuesta del asistente.
+priv fn append_stop_reason(msg: std.json.Cursor, mut out: Vec<sessions.model.Entry>) {
+    let stop = safe_str(msg, "stopReason")
+    if stop == "aborted" {
+        push_event(mut out, "Respuesta interrumpida")
+    } else if stop == "length" {
+        push_event(mut out, "Respuesta cortada por el límite de tokens")
+    } else if stop == "error" {
+        let detail = safe_str(msg, "errorMessage")
+        if detail.trim().len > 0u64 {
+            push_event(mut out, "Error del modelo · ${detail}")
+        } else {
+            push_event(mut out, "Error del modelo")
+        }
+    }
+}
+
+priv fn append_message(c: std.json.Cursor, mut out: Vec<sessions.model.Entry>, mut meta: sessions.model.ThreadMeta) fails { std.json.Bad } {
+    let .Some(msg) = c.opt_field("message")? else { return }
+    let role = msg.str_or("role", "")?
+    if role == "system" {
+        return
+    }
+    if role == "bashExecution" {
+        let command = safe_str(msg, "command")
+        push_entry(mut out, sessions.model.EntryKind.ToolResult, "COMANDO · ${command}", safe_str(msg, "output"), MAX_TOOL_RESULT_CHARS)
+        return
+    }
+    if role == "assistant" {
+        let tokens = add_usage(msg, mut meta)
+        if tokens > 0u64 {
+            meta.context_tokens = tokens
+        }
+        if meta.model.len == 0u64 {
+            meta.model = safe_str(msg, "model")
+        }
+        match msg.opt_field("content")? {
+            .Some(content) => { append_assistant_parts(content, mut out)? }
+            .None => ()
+        }
+        append_stop_reason(msg, mut out)
+        return
+    }
+    let .Some(content) = msg.opt_field("content")? else { return }
+    if role == "user" {
+        let text = collect_text(content)?
+        let images = count_images(msg, "content")
+        if text.trim().len > 0u64 || images > 0u64 {
+            let pictures = sessions.model.counted(images, "imagen", "imágenes")
+            let label = if images == 0u64 { "VOS" } else { "VOS · ${pictures}" }
+            push_entry(mut out, sessions.model.EntryKind.User, label, text, MAX_TEXT_CHARS)
+        }
+    } else if role == "toolResult" {
+        let _ = add_usage(msg, mut meta)
+        let text = collect_text(content)?
+        let failed = safe_first_byte(msg, "isError", 116u8)
+        if text.trim().len > 0u64 || failed {
+            let tool = safe_str(msg, "toolName")
+            let label = if failed { "ERROR · ${tool}" } else { "RESULTADO" }
+            push_entry(mut out, sessions.model.EntryKind.ToolResult, label, text, MAX_TOOL_RESULT_CHARS)
+        }
+    } else if role == "custom" {
+        append_custom(msg, mut out, mut meta)?
+    }
+}
+
+/// Agrega el mensaje de un evento en vivo de Pi, con las mismas reglas que al leer el archivo.
+pub fn append_live_message(c: std.json.Cursor, mut out: Vec<sessions.model.Entry>, mut meta: sessions.model.ThreadMeta) fails { std.json.Bad } {
+    append_message(c, mut out, mut meta)?
+}
+
+/// Agrega el resultado de una compactación en vivo; si falló o se canceló no hay resultado.
+pub fn append_compaction(c: std.json.Cursor, mut out: Vec<sessions.model.Entry>, mut meta: sessions.model.ThreadMeta) fails { std.json.Bad } {
+    let .Some(result) = c.opt_field("result")? else { return }
+    push_compaction(result, mut out, mut meta)
+}
+
+/// Mensajes de extensiones. Respeta `display: false`, igual que la interfaz de Pi; la lista de
+/// tareas es la excepción: no se muestra como mensaje pero alimenta la línea de plan.
+priv fn append_custom(c: std.json.Cursor, mut out: Vec<sessions.model.Entry>, mut meta: sessions.model.ThreadMeta) fails { std.json.Bad } {
+    let custom = safe_str(c, "customType")
+    let text = match c.opt_field("content")? {
+        .Some(content) => collect_text(content)?,
+        .None => "",
+    }
+    if custom == "gentle-todo-state" {
+        meta.plan = sessions.model.plan_line(text)
+        return
+    }
+    if safe_first_byte(c, "display", 102u8) {
+        return
+    }
+    let name = if custom.len == 0u64 { "extensión" } else { custom.clone() }
+    if text.trim().len > 0u64 {
+        push_entry(mut out, sessions.model.EntryKind.Note, "NOTA · ${name}", text, MAX_TOOL_RESULT_CHARS)
+        return
+    }
+    let images = count_images(c, "content") + count_detail_images(c)
+    if images > 0u64 {
+        let pictures = sessions.model.counted(images, "imagen", "imágenes")
+        push_event(mut out, "${pictures} · ${name}")
+    }
+}
+
+priv fn push_compaction(c: std.json.Cursor, mut out: Vec<sessions.model.Entry>, mut meta: sessions.model.ThreadMeta) {
+    let _ = add_usage(c, mut meta)
+    meta.compactions += 1u64
+    // El contexto previo ya no vale: lo informa la próxima respuesta del asistente.
+    meta.context_tokens = 0u64
+    let before = safe_u64(c, "tokensBefore")
+    let label = if before > 0u64 {
+        "COMPACTACIÓN · ${sessions.model.format_count(before)} tokens resumidos"
+    } else {
+        "COMPACTACIÓN"
+    }
+    push_entry(mut out, sessions.model.EntryKind.Summary, label, safe_str(c, "summary"), MAX_TEXT_CHARS)
+}
+
+priv fn append_entry_line(line: str, mut out: Vec<sessions.model.Entry>, mut meta: sessions.model.ThreadMeta) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes)
+    let ty = c.str_or("type", "")?
+    if ty == "message" {
+        append_message(c, mut out, mut meta)?
+    } else if ty == "custom_message" {
+        append_custom(c, mut out, mut meta)?
+    } else if ty == "session" {
+        meta.version = safe_u64(c, "version")
+        meta.forked = safe_str(c, "parentSession").len > 0u64
+    } else if ty == "session_info" {
+        meta.name = safe_str(c, "name")
+    } else if ty == "model_change" {
+        let model = safe_str(c, "modelId")
+        if model.len > 0u64 {
+            if out.len() > 0u64 && meta.model.len > 0u64 && meta.model != model {
+                push_event(mut out, "Modelo · ${model}")
+            }
+            meta.model = model
+        }
+    } else if ty == "thinking_level_change" {
+        let level = safe_str(c, "thinkingLevel")
+        if level.len > 0u64 {
+            if out.len() > 0u64 && meta.thinking.len > 0u64 && meta.thinking != level {
+                push_event(mut out, "Nivel de razonamiento · ${level}")
+            }
+            meta.thinking = level
+        }
+    } else if ty == "compaction" {
+        push_compaction(c, mut out, mut meta)
+    } else if ty == "branch_summary" {
+        let _ = add_usage(c, mut meta)
+        push_entry(mut out, sessions.model.EntryKind.Summary, "RESUMEN DE RAMA", safe_str(c, "summary"), MAX_TEXT_CHARS)
+    } else if ty == "usage" {
+        let _ = add_usage(c, mut meta)
+    } else if ty == "label" {
+        let label = safe_str(c, "label")
+        if label.len > 0u64 {
+            push_event(mut out, "Marcador · ${label}")
+        }
+    } else if ty == "context_edit" {
+        // `opt_field` devuelve `None` tanto para `null` como para un campo ausente.
+        let omitted = c.opt_field("replacement")? is Option.None
+        push_event(mut out, if omitted { "Entrada anterior omitida del contexto" } else { "Entrada anterior editada en el contexto" })
+    }
+}
+
+/// Parsea un transcript completo, saltea líneas inválidas o desconocidas y devuelve las últimas
+/// 800 entradas junto con los metadatos acumulados de toda la sesión.
+pub fn parse_thread_text(text: str) -> (Vec<sessions.model.Entry>, sessions.model.ThreadMeta) {
+    let entries = Vec.new<sessions.model.Entry>()
+    let meta = sessions.model.ThreadMeta {}
+    for line in text.lines() {
+        let _ = try {
+            append_entry_line(line, mut entries, mut meta)?
+            true
+        } catch { std.json.Bad { .. } => false }
+    }
+    (last_entries(move entries), meta)
+}
+
+priv fn last_entries(move entries: Vec<sessions.model.Entry>) -> Vec<sessions.model.Entry> {
+    let n = entries.len()
+    if n > MAX_ENTRIES { entries.slice(n - MAX_ENTRIES, n) } else { move entries }
+}
+
+/// Agrega a un hilo ya leído hasta `at` las líneas completas que se sumaron después. Devuelve hasta
+/// dónde llegó, o `None` si el archivo no continúa lo leído y hay que empezar de nuevo.
+pub fn load_more(path: str, at: u64, mut entries: Vec<sessions.model.Entry>, mut meta: sessions.model.ThreadMeta) -> Option<u64> needs { std.sys.Fs } {
+    if at == 0u64 {
+        return Option.None
+    }
+    let got: Option<u64> = try { read_more(path, at, mut entries, mut meta)? } catch { std.sys.IoError { .. } => Option.None }
+    got
+}
+
+priv fn read_more(path: str, at: u64, mut entries: Vec<sessions.model.Entry>, mut meta: sessions.model.ThreadMeta) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    // Incluye el salto de línea donde terminó la lectura anterior: si ya no está, el archivo cambió.
+    let from = at - 1u64
+    loop {
+        if std.sys.Fs.read_at(fd, from + buf.len(), MORE_BYTES, mut buf)? == 0u64 {
+            break
+        }
+    }
+    let total = buf.len()
+    if total == 0u64 || buf.view_range(0u64, 1u64)[0u64] != 10u8 {
+        return Option.None
+    }
+    let start = 1u64
+    loop {
+        let end = std.bytes.find_byte(buf.view_of(), start, total, 10u8)
+        if end >= total {
+            break
+        }
+        let line = std.text.from_utf8_lossy(buf.view_range(start, end))
+        let _ = try {
+            append_entry_line(line, mut entries, mut meta)?
+            true
+        } catch { std.json.Bad { .. } => false }
+        start = end + 1u64
+    }
+    let n = entries.len()
+    if n > MAX_ENTRIES {
+        entries = entries.slice(n - MAX_ENTRIES, n)
+    }
+    Option.Some(from + start)
+}
+
+priv fn head_id_cwd_inner(line: str) -> Option<(str, str)> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes)
+    let ty = c.str_or("type", "")?
+    if ty != "session" {
+        return Option.None
+    }
+    let id = c.str_or("id", "")?
+    let cwd = c.str_or("cwd", "")?
+    Option.Some((id, cwd))
+}
+
+/// Extrae `(id, cwd)` de una línea de tipo `session`.
+pub fn head_id_cwd(line: str) -> Option<(str, str)> {
+    let r: Option<(str, str)> = try { head_id_cwd_inner(line)? } catch { std.json.Bad { .. } => Option.None }
+    r
+}
+
+priv fn head_model_inner(line: str) -> Option<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes)
+    let ty = c.str_or("type", "")?
+    if ty != "model_change" {
+        return Option.None
+    }
+    let model = c.str_or("modelId", "")?
+    if model.len == 0u64 {
+        return Option.None
+    }
+    Option.Some(model)
+}
+
+/// Extrae `modelId` de la primera línea `model_change`.
+pub fn head_model(line: str) -> Option<str> {
+    let r: Option<str> = try { head_model_inner(line)? } catch { std.json.Bad { .. } => Option.None }
+    r
+}
+
+priv fn head_title_inner(line: str) -> Option<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes)
+    let ty = c.str_or("type", "")?
+    if ty != "message" {
+        return Option.None
+    }
+    let .Some(msg) = c.opt_field("message")? else { return Option.None }
+    let role = msg.str_or("role", "")?
+    if role != "user" {
+        return Option.None
+    }
+    let .Some(content) = msg.opt_field("content")? else { return Option.None }
+    first_text_part(content)?
+}
+
+/// Extrae el primer fragmento de texto de un mensaje de usuario.
+pub fn head_title(line: str) -> Option<str> {
+    let r: Option<str> = try { head_title_inner(line)? } catch { std.json.Bad { .. } => Option.None }
+    r
+}
+
+priv fn head_name_inner(line: str) -> Option<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes)
+    let ty = c.str_or("type", "")?
+    if ty != "session_info" {
+        return Option.None
+    }
+    Option.Some(c.str_or("name", "")?)
+}
+
+/// Extrae el nombre que Pi guarda en `session_info` (`/name`, `--name` o una extensión).
+pub fn head_name(line: str) -> Option<str> {
+    let r: Option<str> = try { head_name_inner(line)? } catch { std.json.Bad { .. } => Option.None }
+    r
+}
+
+/// Lee solo la cabecera del transcript con `FdLineReader`, deteniéndose apenas tiene
+/// sesión, modelo y título, más unas pocas líneas de gracia para el nombre. Devuelve `None` si el archivo no se puede abrir.
+pub fn read_head(path: str, file_name: str) -> Option<sessions.model.SessionInfo> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return Option.None }
+    let opts = std.io.Options { max_line_bytes: MAX_HEAD_LINE_BYTES, buffer_bytes: HEAD_BUFFER_BYTES }
+    let reader = std.io.FdLineReader.new(move fd, file_name.clone(), opts)
+    let id = ""
+    let cwd = ""
+    let model = ""
+    let title = ""
+    let name = ""
+    let grace = 0u64
+    let have_session = false
+    let have_model = false
+    let have_title = false
+    let lines = 0u64
+    let running = true
+    while running {
+        let next: Option<Vec<u8>> = try { reader.next_line_bytes()? } catch {
+            std.sys.IoError { .. } => Option.None
+            std.io.TooLong { .. } => Option.None
+        }
+        match next {
+            .None => { running = false }
+            .Some(raw) => {
+                lines += 1u64
+                let line = std.text.from_utf8_lossy(raw)
+                if !have_session {
+                    match head_id_cwd(line) {
+                        .Some(pair) => {
+                            id = pair.0
+                            cwd = pair.1
+                            have_session = true
+                        }
+                        .None => ()
+                    }
+                }
+                if !have_model {
+                    match head_model(line) {
+                        .Some(m) => {
+                            model = m
+                            have_model = true
+                        }
+                        .None => ()
+                    }
+                }
+                if !have_title {
+                    match head_title(line) {
+                        .Some(t) => {
+                            title = t
+                            have_title = true
+                        }
+                        .None => ()
+                    }
+                }
+                match head_name(line) {
+                    .Some(n) => { name = n }
+                    .None => ()
+                }
+                if have_session && have_model && have_title {
+                    if name.len > 0u64 || grace >= NAME_GRACE_LINES {
+                        running = false
+                    }
+                    grace += 1u64
+                }
+                if lines >= MAX_HEAD_LINES {
+                    running = false
+                }
+            }
+        }
+    }
+    reader.close_quiet()
+    let info = sessions.model.make_info(path.clone(), file_name, id, cwd, model, title)
+    Option.Some(sessions.model.with_name(move info, name))
+}
+
+priv fn list_dir_safe(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let out: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    out
+}
+
+/// Rutas de todos los transcripts: sesiones propias y de subagentes.
+pub fn collect_paths(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths = Vec.new<str>()
+    let pi_root = sessions.model.join_path(home, ".pi/agent")
+    let root_sessions = sessions.model.join_path(pi_root.clone(), "sessions")
+    let root_agents = sessions.model.join_path(pi_root, "gentle-agents/sessions")
+
+    let projects = list_dir_safe(root_sessions)
+    for de in projects {
+        if de.kind is .Dir {
+            let dir = sessions.model.join_path(root_sessions.clone(), de.name)
+            let files = list_dir_safe(dir)
+            for fe in files {
+                if fe.kind is .File && fe.name.ends_with(".jsonl") {
+                    paths.push(sessions.model.join_path(sessions.model.join_path(root_sessions.clone(), de.name), fe.name))
+                }
+            }
+        }
+    }
+
+    let direct = list_dir_safe(root_agents)
+    for fe in direct {
+        if fe.kind is .File && fe.name.ends_with(".jsonl") {
+            paths.push(sessions.model.join_path(sessions.model.join_path(pi_root.clone(), "gentle-agents/sessions"), fe.name))
+        }
+    }
+    paths
+}
+
+/// Recorre ambas raíces de sesiones, reutilizando la caché de cabeceras por ruta para no
+/// releer archivos ya conocidos. Ordena por fecha descendente.
+pub fn scan_sessions(home: str, mut cache: Map<str, sessions.model.SessionInfo>) -> Vec<sessions.model.SessionInfo> needs { std.sys.Fs } {
+    let paths = collect_paths(home)
+    let result = Vec.new<sessions.model.SessionInfo>()
+    for path in paths {
+        match cache.lookup(path) {
+            .Some(info) => result.push(move info)
+            .None => {
+                let file_name = sessions.model.basename(path)
+                match read_head(path.clone(), file_name) {
+                    .Some(info) => {
+                        cache.insert(path.clone(), info.clone())
+                        result.push(move info)
+                    }
+                    .None => ()
+                }
+            }
+        }
+    }
+    result.sort_by(|a: sessions.model.SessionInfo, b: sessions.model.SessionInfo| -> std.Ordering {
+        let by_key = std.text.cmp(a.sort_key, b.sort_key)
+        match by_key {
+            .Less => std.Ordering.Greater
+            .Greater => std.Ordering.Less
+            .Equal => match std.text.cmp(a.path, b.path) {
+                .Less => std.Ordering.Greater
+                .Greater => std.Ordering.Less
+                .Equal => std.Ordering.Equal
+            }
+        }
+    })
+    result
+}
+
+/// Lee el transcript completo y devuelve entradas, metadatos, mensaje de error (vacío si salió bien)
+/// y hasta dónde leyó, para seguir con `load_more`; 0 si la última línea estaba a medio escribir.
+pub fn load_thread(path: str) -> (Vec<sessions.model.Entry>, sessions.model.ThreadMeta, str, u64) needs { std.sys.Fs } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return (Vec.new<sessions.model.Entry>(), sessions.model.ThreadMeta {}, "No se pudo leer el archivo de la sesión.", 0u64)
+    }
+    let text = std.text.from_utf8_lossy(raw)
+    let (entries, meta) = parse_thread_text(text)
+    let n = raw.len()
+    (entries, meta, "", if n > 0u64 && raw[n - 1u64] == 10u8 { n } else { 0u64 })
+}

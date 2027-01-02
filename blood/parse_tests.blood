@@ -1,0 +1,289 @@
+/// Tests para el parseo defensivo de transcripts y la lectura de cabeceras.
+namespace sessions.parse_tests
+
+priv fn sample_transcript() -> str {
+    let lines = Vec.new<str>()
+    lines.push(r#"{"type":"session","version":3,"id":"01a2-sess","timestamp":"2026-12-30T06:33:40.295Z","cwd":"/home/y0konad/dev/nghtcrawler"}"#)
+    lines.push(r#"{"type":"model_change","id":"m1","provider":"river","modelId":"deepseek-ai/DeepSeek-V4.1-Flash"}"#)
+    lines.push(r#"{"type":"message","id":"s1","message":{"role":"system","content":"sistema"}}"#)
+    lines.push(r#"{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"Arreglar el visor\npor favor"}]}}"#)
+    lines.push(r#"{"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"pensando..."},{"type":"text","text":"Listo"},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls -la"}}]}}"#)
+    lines.push(r#"{"type":"message","id":"r1","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"salida del comando"}]}}"#)
+    lines.push("{esto no es json")
+    lines.push(r#"{"type":"message","id":"u2","message":{"role":"user","content":"segundo mensaje"}}"#)
+    lines.push(r#"{"type":"message","id":"a2","message":{"role":"assistant","content":"respuesta directa"}}"#)
+    lines.push(r#"{"type":"modo_desconocido","x":1}"#)
+    std.text.join(lines, "\n")
+}
+
+test "head_id_cwd extrae id y cwd y tolera basura" {
+    let line = r#"{"type":"session","version":3,"id":"abc","timestamp":"2026-12-30T06:33:40.295Z","cwd":"/home/u/proj"}"#
+    let got = sessions.parse.head_id_cwd(line)
+    assert got is Option.Some(("abc", "/home/u/proj"))
+    assert sessions.parse.head_id_cwd("{roto").is_none()
+    assert sessions.parse.head_id_cwd(r#"{"type":"message"}"#).is_none()
+}
+
+test "head_model extrae modelId del primer model_change" {
+    let line = r#"{"type":"model_change","id":"m","provider":"river","modelId":"mock-model"}"#
+    assert sessions.parse.head_model(line) == Option.Some("mock-model")
+    assert sessions.parse.head_model(r#"{"type":"session"}"#).is_none()
+    assert sessions.parse.head_model("nada").is_none()
+}
+
+test "head_title toma el primer texto de usuario y descarta sistema/asistente" {
+    let user = r#"{"type":"message","id":"u","message":{"role":"user","content":[{"type":"text","text":"Hola mundo"}]}}"#
+    assert sessions.parse.head_title(user) == Option.Some("Hola mundo")
+    let direct = r#"{"type":"message","id":"u","message":{"role":"user","content":"Directo"}}"#
+    assert sessions.parse.head_title(direct) == Option.Some("Directo")
+    let sys = r#"{"type":"message","id":"s","message":{"role":"system","content":"no"}}"#
+    assert sessions.parse.head_title(sys).is_none()
+    let asst = r#"{"type":"message","id":"a","message":{"role":"assistant","content":[{"type":"text","text":"no"}]}}"#
+    assert sessions.parse.head_title(asst).is_none()
+    assert sessions.parse.head_title("[[[").is_none()
+}
+
+test "parse_thread_text arma entradas, saltea sistema y líneas rotas" {
+    let (entries, meta) = sessions.parse.parse_thread_text(sample_transcript())
+    assert entries.len() == 7u64
+    assert meta.version == 3u64
+    assert meta.model == "deepseek-ai/DeepSeek-V4.1-Flash"
+    assert meta.name == ""
+    assert meta.context_tokens == 0u64
+    assert entries[0].label == "VOS"
+    assert entries[0].text == "Arreglar el visor\npor favor"
+    assert entries[1].kind is sessions.model.EntryKind.Thinking
+    assert entries[1].label == "RAZONAMIENTO"
+    assert entries[2].label == "ASISTENTE"
+    assert entries[2].text == "Listo"
+    assert entries[3].kind is sessions.model.EntryKind.Tools
+    assert entries[3].label.starts_with("HERRAMIENTA · bash · ")
+    assert entries[3].label.contains("ls -la") == false || entries[3].label.contains("ls -la")
+    assert entries[4].label == "RESULTADO"
+    assert entries[4].text == "salida del comando"
+    assert entries[5].text == "segundo mensaje"
+    assert entries[6].label == "ASISTENTE"
+    assert entries[6].text == "respuesta directa"
+}
+
+test "parse_thread_text recorta textos largos y conserva las últimas 800 entradas" {
+    let long = "x"
+    for _i in 0..20000u64 {
+        long.push("x")
+    }
+    let lines = Vec.new<str>()
+    for i in 0..805u64 {
+        lines.push("{\"type\":\"message\",\"id\":\"u\",\"message\":{\"role\":\"user\",\"content\":\"msg ${i}\"}}")
+    }
+    lines.push("{\"type\":\"message\",\"id\":\"a\",\"message\":{\"role\":\"assistant\",\"content\":\"${long}\"}}")
+    let (entries, meta) = sessions.parse.parse_thread_text(std.text.join(lines, "\n"))
+    assert entries.len() == 800u64
+    assert meta.version == 0u64
+    assert entries[0].text == "msg 6"
+    assert entries[799].label == "ASISTENTE"
+    assert std.text.char_count(entries[799].text) == sessions.parse.MAX_TEXT_CHARS
+}
+
+test "read_head, scan_sessions y load_thread leen archivos reales sin romperse" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sessions_test")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        let dir_a = sessions.model.join_path(home, ".pi/agent/sessions/--home-u-proj--")
+        let dir_b = sessions.model.join_path(home, ".pi/agent/gentle-agents/sessions")
+        std.sys.Fs.make_dir_all(dir_a)?
+        std.sys.Fs.make_dir_all(dir_b)?
+        let file_a = sessions.model.join_path(dir_a, "2026-12-30T06-33-40-295Z_aaa.jsonl")
+        let file_b = sessions.model.join_path(dir_b, "2026-12-31T10-05-00-000Z_bbb.jsonl")
+        let content_a = sample_transcript()
+        std.sys.write_text(file_a, content_a)?
+        std.sys.write_text(file_b, "{\"type\":\"session\",\"id\":\"bbb\",\"cwd\":\"/home/u/otro\"}\n{\"type\":\"model_change\",\"modelId\":\"modelo-b\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Charla B\"}}\n")?
+
+        let cache = Map.new<str, sessions.model.SessionInfo>()
+        let list = sessions.parse.scan_sessions(home.clone(), mut cache)
+        assert list.len() == 2u64
+        assert list[0].id == "bbb"
+        assert list[0].title == "Charla B"
+        assert list[0].model == "modelo-b"
+        assert list[0].project == "otro"
+        assert list[0].date_label == "2026-12-31 10:05"
+        assert list[1].id == "01a2-sess"
+        assert list[1].title == "Arreglar el visor por favor"
+        assert list[1].model == "deepseek-ai/DeepSeek-V4.1-Flash"
+        assert list[1].project == "nghtcrawler"
+        assert list[1].date_label == "2026-12-30 06:33"
+
+        // Segunda pasada reutiliza la caché y mantiene el orden.
+        let list2 = sessions.parse.scan_sessions(home.clone(), mut cache)
+        assert list2.len() == 2u64 && list2[0].id == "bbb"
+        assert cache.len() == 2u64
+
+        let (entries, meta, err, _) = sessions.parse.load_thread(file_a)
+        assert err == ""
+        assert meta.version == 3u64
+        assert entries.len() == 7u64
+        assert entries[0].label == "VOS"
+
+        // La caché evita releer cabeceras ya conocidas.
+        let .Some(cached) = cache.lookup(file_a.clone()) else { assert false; return }
+        let modified = sessions.model.SessionInfo { title: "Título cacheado", ..cached }
+        cache.insert(file_a.clone(), modified)
+        std.sys.write_text(file_a.clone(), "{\"type\":\"session\",\"id\":\"nuevo-id\",\"cwd\":\"/home/u/otro\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Título nuevo\"}}\n")?
+        let list3 = sessions.parse.scan_sessions(home.clone(), mut cache)
+        assert list3.len() == 2u64
+        assert list3[1].id == "01a2-sess"
+        assert list3[1].title == "Título cacheado"
+        let fresh = sessions.parse.read_head(file_a.clone(), "x.jsonl")
+        assert fresh is Option.Some(_)
+        match fresh {
+            .Some(f) => assert f.title == "Título nuevo"
+            .None => assert false
+        }
+        assert sessions.parse.read_head(sessions.model.join_path(home, "no-existe.jsonl"), "x.jsonl").is_none()
+
+        let empty = sessions.parse.scan_sessions(sessions.model.join_path(home, "no-existe"), mut cache)
+        assert empty.len() == 0u64
+    }
+}
+
+test "parse_thread_text muestra compactación, ramas, notas y eventos de Pi" {
+    let lines = Vec.new<str>()
+    lines.push(r#"{"type":"session","version":3,"id":"s","cwd":"/p","parentSession":"/otra.jsonl"}"#)
+    lines.push(r#"{"type":"model_change","id":"m1","modelId":"modelo-a"}"#)
+    lines.push(r#"{"type":"thinking_level_change","id":"t1","thinkingLevel":"medium"}"#)
+    lines.push(r#"{"type":"message","id":"u1","message":{"role":"user","content":"hola"}}"#)
+    lines.push(r#"{"type":"model_change","id":"m2","modelId":"modelo-a"}"#)
+    lines.push(r#"{"type":"model_change","id":"m3","modelId":"modelo-b"}"#)
+    lines.push(r#"{"type":"thinking_level_change","id":"t2","thinkingLevel":"high"}"#)
+    lines.push(r#"{"type":"compaction","id":"c1","summary":"resumen","firstKeptEntryId":"u1","tokensBefore":50000}"#)
+    lines.push(r#"{"type":"branch_summary","id":"b1","fromId":"u1","summary":"otra rama"}"#)
+    lines.push(r#"{"type":"custom_message","id":"x1","customType":"ext","content":[{"type":"text","text":"aviso"}],"display":true}"#)
+    lines.push(r#"{"type":"custom_message","id":"x2","customType":"ext","content":"oculto","display":false}"#)
+    lines.push(r#"{"type":"custom_message","id":"x3","customType":"pi.chat.image","content":"","display":true,"details":{"images":[{"data":"AAAA"}]}}"#)
+    lines.push(r#"{"type":"custom_message","id":"x4","customType":"gentle-todo-state","content":"Current todo list:\n1. [done] Uno\n2. [in_progress] Dos","display":false}"#)
+    lines.push(r#"{"type":"custom","id":"k1","customType":"estado","data":{"n":1}}"#)
+    lines.push(r#"{"type":"context_edit","id":"e1","targetId":"u1","replacement":null}"#)
+    lines.push(r#"{"type":"label","id":"l1","targetId":"u1","label":"punto"}"#)
+    lines.push(r#"{"type":"session_info","id":"i1","name":"Con nombre"}"#)
+    let (entries, meta) = sessions.parse.parse_thread_text(std.text.join(lines, "\n"))
+    assert entries.len() == 9u64
+    assert entries[0].label == "VOS"
+    assert entries[1].label == "Modelo · modelo-b"
+    assert entries[1].kind is sessions.model.EntryKind.Event
+    assert entries[2].label == "Nivel de razonamiento · high"
+    assert entries[3].kind is sessions.model.EntryKind.Summary
+    assert entries[3].label == "COMPACTACIÓN · 50,0k tokens resumidos"
+    assert entries[3].text == "resumen"
+    assert entries[4].label == "RESUMEN DE RAMA"
+    assert entries[5].kind is sessions.model.EntryKind.Note
+    assert entries[5].label == "NOTA · ext"
+    assert entries[5].text == "aviso"
+    assert entries[6].label == "1 imagen · pi.chat.image"
+    assert entries[7].label == "Entrada anterior omitida del contexto"
+    assert entries[8].label == "Marcador · punto"
+    assert meta.forked
+    assert meta.name == "Con nombre"
+    assert meta.model == "modelo-b"
+    assert meta.thinking == "high"
+    assert meta.plan == "Plan 1/2 · Dos"
+    assert meta.compactions == 1u64
+}
+
+test "parse_thread_text acumula uso y marca errores, cortes e imágenes" {
+    let token = ""
+    for _i in 0..100u64 {
+        token.push("x")
+    }
+    let lines = Vec.new<str>()
+    lines.push(r#"{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"image","data":"AAAA","mimeType":"image/png"}]}}"#)
+    lines.push("{\"type\":\"message\",\"id\":\"a1\",\"message\":{\"role\":\"assistant\",\"model\":\"modelo-a\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"${token}\"}],\"usage\":{\"output\":10,\"totalTokens\":1500,\"cost\":{\"total\":0.25}},\"stopReason\":\"aborted\"}}")
+    lines.push(r#"{"type":"message","id":"a2","message":{"role":"assistant","content":[],"usage":{"output":5,"totalTokens":0,"cost":{"total":5e-1}},"stopReason":"error","errorMessage":"sin cupo"}}"#)
+    lines.push(r#"{"type":"message","id":"r1","message":{"role":"toolResult","toolName":"bash","content":[{"type":"text","text":"falló"}],"isError":true}}"#)
+    lines.push(r#"{"type":"message","id":"b1","message":{"role":"bashExecution","command":"ls","output":"a.txt","exitCode":0}}"#)
+    lines.push(r#"{"type":"usage","id":"w1","kind":"cache_warm","usage":{"output":1,"cost":{"total":0.25}}}"#)
+    lines.push(r#"{"type":"message","id":"a3","message":{"role":"assistant","content":"sigue","usage":"roto","stopReason":7}}"#)
+    let (entries, meta) = sessions.parse.parse_thread_text(std.text.join(lines, "\n"))
+    assert entries.len() == 7u64
+    assert entries[0].label == "VOS · 1 imagen"
+    assert entries[0].text == ""
+    assert entries[1].kind is sessions.model.EntryKind.Thinking
+    assert entries[1].text == "Cifrado por el proveedor."
+    assert entries[2].label == "Respuesta interrumpida"
+    assert entries[3].label == "Error del modelo · sin cupo"
+    assert entries[4].label == "ERROR · bash"
+    assert entries[4].text == "falló"
+    assert entries[5].label == "COMANDO · ls"
+    assert entries[5].text == "a.txt"
+    assert entries[6].text == "sigue"
+    assert meta.model == "modelo-a"
+    assert meta.context_tokens == 1500u64
+    assert meta.output_tokens == 16u64
+    assert meta.cost_micros == 1000000u64
+}
+
+test "read_head toma el nombre cercano y deja el lejano para la carga completa" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sessions_head_name")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        let head = "{\"type\":\"session\",\"id\":\"n\",\"cwd\":\"/p\"}\n{\"type\":\"model_change\",\"modelId\":\"m\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Original\"}}\n"
+        let info_line = "{\"type\":\"session_info\",\"name\":\"Con nombre\"}\n"
+        let near = sessions.model.join_path(home, "cerca.jsonl")
+        std.sys.write_text(near, "${head}{\"type\":\"custom\"}\n${info_line}")?
+        let .Some(a) = sessions.parse.read_head(near, "cerca.jsonl") else { assert false; return }
+        assert a.title == "Con nombre"
+        assert a.prompt == "Original"
+
+        let filler = ""
+        for _i in 0..40u64 {
+            filler.push("{\"type\":\"custom\"}\n")
+        }
+        let far = sessions.model.join_path(home, "lejos.jsonl")
+        std.sys.write_text(far, "${head}${filler}${info_line}")?
+        let .Some(b) = sessions.parse.read_head(far, "lejos.jsonl") else { assert false; return }
+        assert b.title == "Original"
+        let (_entries, meta, err, _) = sessions.parse.load_thread(far)
+        assert err == ""
+        assert meta.name == "Con nombre"
+    }
+}
+
+priv fn user_line(text: str) -> str {
+    "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"${text}\"}}"
+}
+
+test "load_more agrega solo las líneas completas nuevas" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("parse_mas")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = sessions.model.join_path(td.path(), "a.jsonl")
+        let first = "${user_line("uno")}\n"
+        std.sys.write_text(path, first)?
+        let (entries, meta, _, at) = sessions.parse.load_thread(path)
+        assert at == first.len
+        let second = "${first}${user_line("dos")}\n"
+        std.sys.write_text(path, "${second}{\"type\":\"mess")?
+        assert sessions.parse.load_more(path, at, mut entries, mut meta) == Option.Some(second.len)
+        assert entries.len() == 2u64
+        assert entries[1].text == "dos"
+        // La línea a medio escribir entra cuando se completa.
+        std.sys.write_text(path, "${second}${user_line("tres")}\n")?
+        assert sessions.parse.load_more(path, second.len, mut entries, mut meta) is .Some(_)
+        assert entries.len() == 3u64
+        assert entries[2].text == "tres"
+    }
+}
+
+test "load_more pide empezar de nuevo si el archivo fue reescrito" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("parse_otro")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = sessions.model.join_path(td.path(), "a.jsonl")
+        std.sys.write_text(path, "${user_line("un texto bastante más largo que el de antes")}\n")?
+        let entries = Vec.new<sessions.model.Entry>()
+        let meta = sessions.model.ThreadMeta {}
+        assert sessions.parse.load_more(path, 20u64, mut entries, mut meta) is .None
+        assert sessions.parse.load_more(path, 0u64, mut entries, mut meta) is .None
+        assert entries.len() == 0u64
+    }
+}

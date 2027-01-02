@@ -1,0 +1,166 @@
+/// Tests para los helpers puros de `sessions.model`.
+namespace sessions.model_tests
+
+priv fn info_for(cwd: str, title: str) -> sessions.model.SessionInfo {
+    sessions.model.SessionInfo {
+        path: "${cwd}/a.jsonl"
+        file_name: "2026-12-30T06-33-40-295Z_a.jsonl"
+        id: "a"
+        cwd: cwd.clone()
+        project: sessions.model.basename(cwd)
+        model: "modelo-x"
+        title: title.clone()
+        sort_key: "2026-12-30T06-33-40-295Z_a.jsonl"
+        date_label: "2026-12-30 06:33"
+    }
+}
+
+test "truncate_chars respeta límite y agrega elipsis" {
+    assert sessions.model.truncate_chars("hola mundo", 5u64) == "hola…"
+    assert sessions.model.truncate_chars("hola", 5u64) == "hola"
+    assert sessions.model.truncate_chars("ñandú", 5u64) == "ñandú"
+    assert sessions.model.truncate_chars("ñandú", 4u64) == "ñan…"
+    assert sessions.model.truncate_chars("ñandú grande", 4u64) == "ñan…"
+    assert sessions.model.truncate_chars("", 3u64) == ""
+}
+
+test "one_line y clean reemplazan saltos y tabs" {
+    assert sessions.model.one_line("a\nb\r\nc\td") == "a b  c d"
+    assert sessions.model.clean("  hola\nmundo  ", 4u64) == "  h…"
+}
+
+test "fold y basename" {
+    assert sessions.model.fold("ÑANDÚ Árbol") == "ñandú árbol"
+    assert sessions.model.basename("/home/y0konad/dev/nghtcrawler") == "nghtcrawler"
+    assert sessions.model.basename("/home/y0konad/") == "y0konad"
+    assert sessions.model.basename("") == ""
+}
+
+test "date_label extrae fecha y hora del nombre" {
+    let name = "2026-12-30T06-33-40-295Z_01a2c5a7-86c6-7252-971a-61c433fc6b9d.jsonl"
+    assert sessions.model.date_label(name) == "2026-12-30 06:33"
+    assert sessions.model.date_label("corto.jsonl") == ""
+    assert sessions.model.date_label("2026-12-30T06-33-40-295Z_x") == "2026-12-30 06:33"
+}
+
+test "join_path no duplica barras" {
+    assert sessions.model.join_path("/home/u", ".pi/agent") == "/home/u/.pi/agent"
+    assert sessions.model.join_path("/home/u/", ".pi/agent") == "/home/u/.pi/agent"
+    assert sessions.model.join_path("", "x") == "x"
+}
+
+test "with_name usa el nombre de Pi y conserva el primer mensaje" {
+    let named = sessions.model.with_name(info_for("/home/u/alpha", "Arreglar el visor"), " Visor\nnuevo ")
+    assert named.title == "Visor nuevo"
+    assert named.prompt == "Arreglar el visor"
+    let same = sessions.model.with_name(info_for("/home/u/alpha", "Arreglar el visor"), "   ")
+    assert same.title == "Arreglar el visor"
+    assert same.prompt == ""
+}
+
+test "with_meta aplica el modelo vigente y respeta los datos ausentes" {
+    let kept = sessions.model.with_meta(info_for("/home/u/alpha", "uno"), sessions.model.ThreadMeta {})
+    assert kept.title == "uno"
+    assert kept.model == "modelo-x"
+    let next = sessions.model.with_meta(info_for("/home/u/alpha", "uno"), sessions.model.ThreadMeta { name: "dos", model: "modelo-y" })
+    assert next.title == "dos"
+    assert next.model == "modelo-y"
+}
+
+test "decimal_to_micros lee decimales, exponentes y descarta lo inválido" {
+    assert sessions.model.decimal_to_micros("0") == 0u64
+    assert sessions.model.decimal_to_micros("1.5") == 1500000u64
+    assert sessions.model.decimal_to_micros("0.0031557") == 3155u64
+    assert sessions.model.decimal_to_micros("5.64e-05") == 56u64
+    assert sessions.model.decimal_to_micros("-1") == 0u64
+    assert sessions.model.decimal_to_micros("1e40") == 0u64
+    assert sessions.model.decimal_to_micros("99999999999999999999") == 0u64
+}
+
+test "los contadores, costos y plurales se formatean en español" {
+    assert sessions.model.format_count(950u64) == "950"
+    assert sessions.model.format_count(193041u64) == "193,0k"
+    assert sessions.model.format_count(1234567u64) == "1,2M"
+    assert sessions.model.format_count(999999999u64) == "999,9M"
+    assert sessions.model.format_count(3842329747u64) == "3,8 mil M"
+    assert sessions.model.format_cost(0u64) == ""
+    assert sessions.model.format_cost(3155u64) == "menos de USD 0,01"
+    assert sessions.model.format_cost(12050000u64) == "USD 12,05"
+    assert sessions.model.counted(1u64, "sesión", "sesiones") == "1 sesión"
+    assert sessions.model.counted(0u64, "sesión", "sesiones") == "0 sesiones"
+    assert sessions.model.add_capped(2u64, 3u64) == 5u64
+    assert sessions.model.add_capped(2u64, 18000000000000000000u64) == 2u64
+}
+
+test "context_line muestra cuánto falta para compactar" {
+    assert sessions.model.context_line(0u64, 250000u64) == ""
+    assert sessions.model.context_line(120000u64, 250000u64) == "contexto 120,0k de 250,0k"
+    assert sessions.model.context_line(120000u64, 0u64) == "contexto 120,0k"
+}
+
+test "meta_line omite lo que la sesión no registró" {
+    assert sessions.model.meta_line(sessions.model.ThreadMeta {}) == ""
+    let meta = sessions.model.ThreadMeta {
+        version: 3u64
+        forked: true
+        thinking: "medium"
+        context_tokens: 193041u64
+        compactions: 2u64
+    }
+    assert sessions.model.meta_line(meta) == "formato v3 · bifurcada · razonamiento medium · contexto 193,0k · 2 compactaciones"
+}
+
+test "plan_line resume la lista de tareas" {
+    assert sessions.model.plan_line("Current todo list: no open tasks.") == ""
+    assert sessions.model.plan_line("Current todo list:\n1. [done] Recon\n2. [in_progress] Escribir\n3. [pending] Revisar") == "Plan 1/3 · Escribir"
+    assert sessions.model.plan_line("Current todo list:\n1. [done] Recon") == "Plan 1/1"
+}
+
+test "is_opaque distingue un token cifrado de texto normal" {
+    let token = "rt1.prd1."
+    for _i in 0..90u64 {
+        token.push("x")
+    }
+    assert sessions.model.is_opaque(token)
+    assert !sessions.model.is_opaque("rt1.corto")
+    assert !sessions.model.is_opaque("Primero reviso el parser y después los tests, porque el formato cambió hace poco tiempo.")
+}
+
+priv fn info(path: str, cwd: str) -> sessions.model.SessionInfo {
+    sessions.model.make_info(path, sessions.model.basename(path), "id", cwd, "m", "t")
+}
+
+test "list_workspaces sigue el orden de las carpetas y saltea subagentes, charlas viejas y carpetas borradas" {
+    let infos = Vec.new<sessions.model.SessionInfo>()
+    infos.push(info("/h/.pi/agent/gentle-agents/sessions/2027-01-03T00-00-00-000Z_a.jsonl", "/h/uno"))
+    infos.push(info("/h/.pi/agent/sessions/x/2027-01-03T00-00-00-000Z_b.jsonl", "/h/dos"))
+    infos.push(info("/h/.pi/agent/sessions/x/2027-01-02T10-00-00-000Z_c.jsonl", "/h/uno"))
+    infos.push(info("/h/.pi/agent/sessions/x/2027-01-02T09-59-59-999Z_d.jsonl", "/h/dos"))
+    infos.push(info("/h/.pi/agent/sessions/x/2027-01-03T00-00-00-000Z_e.jsonl", "/h/otra"))
+    let folders = Vec.new<str>()
+    for f in ["/h/uno", "/h/dos", "/h/borrada", "/h/vacia"] {
+        folders.push(f.clone())
+    }
+    let gone = Vec.new<str>()
+    gone.push("/h/borrada")
+    let list = sessions.model.list_workspaces(infos, folders, "2027-01-02T10-00-00-000Z", gone)
+    assert list.len() == 3u64
+    assert list[0].name == "uno"
+    assert list[0].rows.len() == 1u64
+    assert list[0].rows[0] == 2u64
+    assert list[1].rows.len() == 1u64
+    assert list[1].rows[0] == 1u64
+    assert list[2].name == "vacia"
+    assert list[2].rows.len() == 0u64
+}
+
+test "file_stamp usa el formato de los archivos de Pi" {
+    assert sessions.model.file_stamp(0i64) == "1970-01-01T00-00-00-000Z"
+    assert sessions.model.file_stamp(1798881271881000000i64) == "2027-01-02T09-14-31-881Z"
+}
+
+test "short_path abrevia solo la carpeta personal" {
+    assert sessions.model.short_path("/h/u", "/h/u") == "~"
+    assert sessions.model.short_path("/h/u/dev/app", "/h/u") == "~/dev/app"
+    assert sessions.model.short_path("/h/urano", "/h/u") == "/h/urano"
+}

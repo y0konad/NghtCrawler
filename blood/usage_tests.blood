@@ -1,0 +1,155 @@
+/// Tests del conteo de tokens por día.
+namespace sessions.usage_tests
+
+priv fn day(year: i32, month: std.time.Month, n: std.time.Day) -> i64 {
+    std.time.days_from_civil(std.time.Date { year: year, month: month, day: n })
+}
+
+priv fn usage_line(stamp: str, usage: str) -> str {
+    "{\"type\":\"message\",\"timestamp\":\"${stamp}\",\"message\":{\"role\":\"assistant\",\"usage\":{${usage}}}}"
+}
+
+test "line_usage lee el total informado, lo calcula si falta e ignora el resto" {
+    let full = usage_line("2027-01-01T10:00:00.000Z", "\"input\":5,\"totalTokens\":12")
+    assert sessions.usage.line_usage(std.bytes.of_str(full)) == Option.Some(("2027-01-01T10:00:00.000Z", 12u64))
+    let parts = usage_line("2027-01-01T10:00:00.000Z", "\"input\":5,\"output\":1,\"cacheRead\":3")
+    assert sessions.usage.line_usage(std.bytes.of_str(parts)) == Option.Some(("2027-01-01T10:00:00.000Z", 9u64))
+    let top = r#"{"type":"compaction","timestamp":"2027-01-01T10:00:00.000Z","usage":{"totalTokens":7}}"#
+    assert sessions.usage.line_usage(std.bytes.of_str(top)) == Option.Some(("2027-01-01T10:00:00.000Z", 7u64))
+    let quoted = r#"{"type":"message","timestamp":"2027-01-01T10:00:00.000Z","message":{"role":"user","content":"\"usage\":{\"totalTokens\":9}"}}"#
+    assert sessions.usage.line_usage(std.bytes.of_str(quoted)) is .None
+    assert sessions.usage.line_usage(std.bytes.of_str(r#"{"usage":{rota"#)) is .None
+}
+
+test "el contador suma ambas raíces, lee solo lo nuevo y detecta archivos reescritos" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("sessions_usage")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        let own = sessions.model.join_path(home, ".pi/agent/sessions/x")
+        let agents = sessions.model.join_path(home, ".pi/agent/gentle-agents/sessions")
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.Fs.make_dir_all(agents)?
+        let a = sessions.model.join_path(own, "a.jsonl")
+        // Mediodía UTC: cae en el mismo día en cualquier zona entre -12 y +11.
+        let first = usage_line("2027-01-01T12:00:00.000Z", "\"totalTokens\":10")
+        std.sys.write_text(a, "${first}\n")?
+        std.sys.write_text(sessions.model.join_path(agents, "b.jsonl"), "${first}\n")?
+        let sc = sessions.usage.Scanner.new()
+        let d1 = day(2027i32, 1u8, 1u8)
+        let one = sc.scan(home)
+        assert one.lookup(d1) == Option.Some(20u64)
+
+        // Una línea a medio escribir no se cuenta hasta que termina, y nunca dos veces.
+        let second = usage_line("2027-01-02T12:00:00.000Z", "\"totalTokens\":5")
+        let cut = second.len - 4u64
+        let half = second[0u64..cut].clone()
+        std.sys.write_text(a, "${first}\n${half}")?
+        let two = sc.scan(home)
+        assert two.lookup(d1) == Option.Some(20u64)
+        assert two.len() == 1u64
+        std.sys.write_text(a, "${first}\n${second}\n")?
+        let three = sc.scan(home)
+        assert three.lookup(d1) == Option.Some(20u64)
+        assert three.lookup(d1 + 1i64) == Option.Some(5u64)
+
+        std.sys.write_text(a, "${second}\n")?
+        let four = sc.scan(home)
+        assert four.lookup(d1) == Option.Some(10u64)
+        assert four.lookup(d1 + 1i64) == Option.Some(5u64)
+    }
+}
+
+test "el resumen se actualiza solo con conteos completos" {
+    let days = Map.new<i64, u64>()
+    days.insert(20820i64, 7u64)
+    let text = sessions.usage.report(days, 20821i64)
+    assert text == "20820 7\nfin 20821\n"
+    let sum = sessions.usage.Summary {}
+    let partial = Map.new<i64, u64>()
+    let lines = Vec.new<str>()
+    lines.push("20820 7")
+    lines.push("basura")
+    sessions.usage.absorb(mut sum, mut partial, lines)
+    assert !sum.ready
+    assert sessions.usage.on_day(sum, 20820i64) == 0u64
+    let end = Vec.new<str>()
+    end.push("fin 20821")
+    sessions.usage.absorb(mut sum, mut partial, end)
+    assert sum.ready
+    assert sum.today == 20821i64
+    assert sessions.usage.on_day(sum, 20820i64) == 7u64
+    assert partial.len() == 0u64
+}
+
+test "mes, año y grilla respetan el calendario" {
+    let (m0, m1) = sessions.usage.month_span(2028i32, 2u8)
+    assert m1 - m0 == 29i64
+    let (y0, y1) = sessions.usage.year_span(2027i32)
+    assert y1 - y0 == 365i64
+    // El 1 de enero de 2027 es viernes.
+    assert sessions.usage.week_row(y0) == 4u64
+    assert sessions.usage.grid_cell(y0, 2027i32) == (0u64, 4u64)
+    assert sessions.usage.grid_cell(y0 + 3i64, 2027i32) == (1u64, 0u64)
+    assert sessions.year_day_at(0.0, 60.0, 14.0, y0, y1) == y0
+    assert sessions.year_day_at(15.0, 1.0, 14.0, y0, y1) == y0 + 3i64
+    assert sessions.year_day_at(0.0, 1.0, 14.0, y0, y1) == 0i64
+}
+
+test "los totales suman el período y la intensidad va de 0 a 4" {
+    let sum = sessions.usage.Summary {}
+    sum.days.insert(10i64, 5u64)
+    sum.days.insert(11i64, 6u64)
+    sum.days.insert(12i64, 7u64)
+    assert sessions.usage.between(sum, 10i64, 12i64) == 11u64
+    assert sessions.usage.level(0u64, 10u64, 1000u64) == 0u64
+    assert sessions.usage.level(10u64, 10u64, 1000u64) == 1u64
+    assert sessions.usage.level(100u64, 10u64, 1000u64) == 2u64
+    assert sessions.usage.level(400u64, 10u64, 1000u64) == 3u64
+    assert sessions.usage.level(1000u64, 10u64, 1000u64) == 4u64
+    assert sessions.usage.level(5u64, 5u64, 5u64) == 4u64
+}
+
+test "day_line nombra el día y avisa si no hubo uso" {
+    let sum = sessions.usage.Summary {}
+    let d = day(2027i32, 1u8, 1u8)
+    sum.days.insert(d, 28340532u64)
+    assert sessions.usage.day_line(sum, d) == "viernes 1 de enero · 28,3M tokens"
+    assert sessions.usage.day_line(sum, d + 1i64) == "sábado 2 de enero · sin uso"
+}
+
+test "total, días activos y racha salen de los días con uso" {
+    let sum = sessions.usage.Summary {}
+    for (d, n) in [(10i64, 5u64), (11i64, 6u64), (13i64, 1u64), (14i64, 1u64), (15i64, 1u64), (16i64, 0u64), (30i64, 2u64)] {
+        sum.days.insert(d, n)
+    }
+    assert sessions.usage.total(sum) == 16u64
+    assert sessions.usage.active_days(sum, 10i64, 20i64) == 5u64
+    assert sessions.usage.longest_streak(sum, 10i64, 20i64) == 3u64
+    assert sessions.usage.longest_streak(sum, 14i64, 20i64) == 2u64
+    assert sessions.usage.longest_streak(sum, 17i64, 20i64) == 0u64
+}
+
+test "la grilla y las barras entran en ventanas angostas" {
+    let st = sessions.State {}
+    assert sessions.cell_step(st, 54u64) == 13.5
+    assert sessions.cell_step(st, 53u64) == 14.0
+    for width in [700.0f32, 820.0, 945.0, 1180.0, 1696.0] {
+        st.width = width
+        assert sessions.cell_step(st, 54u64) * 54.0 + 32.0 <= sessions.usage_width(st)
+    }
+    st.width = 945.0
+    let narrow = sessions.cell_step(st, 54u64)
+    st.sidebar_open = false
+    assert sessions.cell_step(st, 54u64) > narrow
+}
+
+test "el mínimo y el máximo del período no cuentan los días sin uso" {
+    let sum = sessions.usage.Summary {}
+    for (d, n) in [(10i64, 50u64), (11i64, 0u64), (12i64, 900u64), (13i64, 7u64), (30i64, 1u64)] {
+        sum.days.insert(d, n)
+    }
+    assert sessions.usage.extremes(sum, 10i64, 20i64) == (7u64, 900u64)
+    assert sessions.usage.extremes(sum, 12i64, 13i64) == (900u64, 900u64)
+    assert sessions.usage.extremes(sum, 20i64, 30i64) == (0u64, 0u64)
+}

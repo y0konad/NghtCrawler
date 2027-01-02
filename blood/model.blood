@@ -1,0 +1,500 @@
+/// Modelo de datos y helpers puros para el visor de sesiones de Pi.
+namespace sessions.model
+
+pub enum EntryKind {
+    User
+    Assistant
+    Tools
+    ToolResult
+    Thinking
+    /// Resumen de compactación o de rama abandonada.
+    Summary
+    /// Mensaje visible que agregó una extensión (`custom_message`).
+    Note
+    /// Cambio puntual: modelo, nivel de razonamiento, corte, marcador o edición de contexto.
+    Event
+}
+
+pub struct Entry {
+    pub kind: EntryKind
+    pub label: str
+    pub text: str
+}
+
+pub struct SessionInfo {
+    pub path: str
+    pub file_name: str
+    pub id: str
+    pub cwd: str
+    pub project: str
+    pub model: str
+    pub title: str
+    pub sort_key: str
+    pub date_label: str
+    /// Primer mensaje del usuario cuando `title` viene del nombre que guardó Pi.
+    pub prompt: str = ""
+}
+
+/// Datos de una sesión que solo se conocen al leer el transcript completo.
+pub struct ThreadMeta {
+    pub version: u64 = 0u64
+    pub forked: bool = false
+    pub name: str = ""
+    pub model: str = ""
+    pub thinking: str = ""
+    pub plan: str = ""
+    pub context_tokens: u64 = 0u64
+    pub output_tokens: u64 = 0u64
+    pub cost_micros: u64 = 0u64
+    pub compactions: u64 = 0u64
+}
+
+/// Carpeta de trabajo con las charlas propias que se abrieron en ella.
+pub struct Workspace {
+    pub key: str
+    pub name: str
+    /// Índices en la lista de sesiones, de la más nueva a la más vieja.
+    pub rows: Vec<u64>
+}
+
+/// Las sesiones de subagentes las crea Gentle al delegar; no son charlas del usuario.
+pub fn is_agent(info: SessionInfo) -> bool {
+    info.path.contains("/gentle-agents/sessions/")
+}
+
+/// Arma un workspace por carpeta de `folders`, con las charlas propias empezadas desde `since`
+/// (marca con el formato del nombre de los archivos de Pi). Saltea las carpetas de `gone`.
+pub fn list_workspaces(infos: Vec<SessionInfo>, folders: Vec<str>, since: str, gone: Vec<str>) -> Vec<Workspace> {
+    let out = Vec.new<Workspace>()
+    for folder in folders {
+        let skip = false
+        for g in gone {
+            if g == folder {
+                skip = true
+            }
+        }
+        if skip {
+            continue
+        }
+        let rows = Vec.new<u64>()
+        for i in 0..infos.len() {
+            let info = infos[i]
+            if info.cwd == folder && !is_agent(info) && !(std.text.cmp(info.sort_key, since) is .Less) {
+                rows.push(i)
+            }
+        }
+        out.push(Workspace { key: folder.clone(), name: workspace_name(folder), rows: move rows })
+    }
+    out
+}
+
+/// Marca de tiempo como la que Pi pone al principio del nombre de cada sesión
+/// (`2027-01-02T09-14-31-881Z`), para compararlas como texto.
+pub fn file_stamp(ns: i64) -> str {
+    let ms = ns / 1000000i64
+    let day = ms / 86400000i64
+    let rest = (ms % 86400000i64).to_u64()
+    let d = std.time.civil_from_days(day)
+    let (month, n) = (pad(d.month.to_u64(), 2u64), pad(d.day.to_u64(), 2u64))
+    let (h, m) = (pad(rest / 3600000u64, 2u64), pad(rest / 60000u64 % 60u64, 2u64))
+    let (sec, milli) = (pad(rest / 1000u64 % 60u64, 2u64), pad(rest % 1000u64, 3u64))
+    "${d.year}-${month}-${n}T${h}-${m}-${sec}-${milli}Z"
+}
+
+priv fn pad(n: u64, width: u64) -> str {
+    let out = "${n}"
+    while out.len < width {
+        out = "0${out}"
+    }
+    out
+}
+
+/// Primera letra o número de un nombre, en mayúscula.
+pub fn initial(name: str) -> str {
+    for c in std.text.chars(name) {
+        if c != '.' && c != '-' && c != '_' && c != ' ' {
+            let out = ""
+            out.push_char(c)
+            return std.text.upper(out)
+        }
+    }
+    "·"
+}
+
+pub fn workspace_name(key: str) -> str {
+    let raw = basename(key)
+    if raw.len == 0u64 { key.clone() } else { raw }
+}
+
+/// Ruta con la carpeta personal abreviada.
+pub fn short_path(path: str, home: str) -> str {
+    if home.len > 0u64 && path == home {
+        return "~"
+    }
+    let prefix = "${home}/"
+    if home.len > 0u64 && path.starts_with(prefix) {
+        let rest = path[prefix.len..path.len].clone()
+        return "~/${rest}"
+    }
+    path.clone()
+}
+
+/// Recorta `s` a lo sumo `max_chars` caracteres, agregando “…” si hubo corte.
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    let count = std.text.char_count(s)
+    if count <= max_chars {
+        return s.clone()
+    }
+    if max_chars == 0u64 {
+        return ""
+    }
+    let keep = max_chars - 1u64
+    let out = ""
+    let at = 0u64
+    let n = 0u64
+    while at < s.len && n < keep {
+        let d = std.text.decode_char(s, at)
+        out.push_char(d.c)
+        at += d.len
+        n += 1u64
+    }
+    out.push("…")
+    out
+}
+
+/// Convierte saltos de línea, retornos y tabs en espacios simples.
+pub fn one_line(s: str) -> str {
+    let out = ""
+    let at = 0u64
+    while at < s.len {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        if d.c == '\n' || d.c == '\r' || d.c == '\t' {
+            out.push(" ")
+        } else if d.c == 0u32 {
+            ()
+        } else {
+            out.push_char(d.c)
+        }
+    }
+    out
+}
+
+/// Limpia a una sola línea y recorta a `max_chars` caracteres.
+pub fn clean(s: str, max_chars: u64) -> str {
+    one_line(truncate_chars(s, max_chars))
+}
+
+/// Recorta a `max_chars` conservando los saltos de línea; los tabs pasan a dos espacios.
+pub fn clean_text(s: str, max_chars: u64) -> str {
+    let cut = truncate_chars(s, max_chars)
+    let out = ""
+    let at = 0u64
+    while at < cut.len {
+        let d = std.text.decode_char(cut, at)
+        at += d.len
+        if d.c == '\t' {
+            out.push("  ")
+        } else if d.c == '\r' || d.c == 0u32 {
+            ()
+        } else {
+            out.push_char(d.c)
+        }
+    }
+    out.trim()
+}
+
+/// Minúscula simple para búsqueda (ASCII + vocales y eñe latinas).
+pub fn fold_char(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 {
+        c + 32u32
+    } else if c == 0xC1u32 { 0xE1u32 }
+    else if c == 0xC9u32 { 0xE9u32 }
+    else if c == 0xCDu32 { 0xEDu32 }
+    else if c == 0xD3u32 { 0xF3u32 }
+    else if c == 0xDAu32 { 0xFAu32 }
+    else if c == 0xDCu32 { 0xFCu32 }
+    else if c == 0xD1u32 { 0xF1u32 }
+    else { c }
+}
+
+pub fn fold(s: str) -> str {
+    let out = ""
+    let at = 0u64
+    while at < s.len {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        out.push_char(std.text.Char(fold_char(d.c)))
+    }
+    out
+}
+
+/// Último componente no vacío de una ruta separada por `/`.
+pub fn basename(path: str) -> str {
+    let parts = path.trim().split("/")
+    let i = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if parts[i].len > 0u64 {
+            return parts[i].clone()
+        }
+    }
+    ""
+}
+
+/// Une directorio y nombre con `/` sin duplicar separadores.
+pub fn join_path(base: str, name: str) -> str {
+    if base.len == 0u64 {
+        return name.clone()
+    }
+    if name.len == 0u64 {
+        return base.clone()
+    }
+    if base.ends_with("/") {
+        "${base}${name}"
+    } else {
+        "${base}/${name}"
+    }
+}
+
+/// Formatea el prefijo `YYYY-MM-DDTHH-MM-SS-mmmZ_` como `YYYY-MM-DD HH:MM`.
+pub fn date_label(file_name: str) -> str {
+    let at = 0u64
+    let n = 0u64
+    while at < file_name.len && n < 16u64 {
+        let b = file_name.byte(at)
+        if b >= 128u8 {
+            return ""
+        }
+        at += 1u64
+        n += 1u64
+    }
+    if n < 16u64 {
+        return ""
+    }
+    let date = file_name[0u64..10u64].clone()
+    let hh = file_name[11u64..13u64].clone()
+    let mm = file_name[14u64..16u64].clone()
+    "${date} ${hh}:${mm}"
+}
+
+/// Título en una sola línea, sin espacios sobrantes y de hasta 90 caracteres.
+pub fn short_title(s: str) -> str {
+    one_line(truncate_chars(s, 90u64)).trim()
+}
+
+/// Aplica el nombre que guardó Pi (`session_info`) y conserva el primer mensaje para la búsqueda.
+pub fn with_name(move info: SessionInfo, name: str) -> SessionInfo {
+    let title = short_title(name)
+    if title.len == 0u64 || title == info.title {
+        return info
+    }
+    let prompt = if info.prompt.len == 0u64 { info.title.clone() } else { info.prompt.clone() }
+    SessionInfo { title: title, prompt: prompt, ..info }
+}
+
+/// Completa la ficha con lo que se supo al leer el transcript entero: nombre y modelo vigente.
+pub fn with_meta(move info: SessionInfo, meta: ThreadMeta) -> SessionInfo {
+    let model = if meta.model.len == 0u64 { info.model.clone() } else { meta.model.clone() }
+    let named = with_name(move info, meta.name)
+    SessionInfo { model: model, ..named }
+}
+
+/// Suma con tope: un contador absurdo en el archivo se ignora en vez de desbordar.
+pub fn add_capped(a: u64, b: u64) -> u64 {
+    let cap = 1000000000000000u64
+    if b > cap || a > cap { a } else { a + b }
+}
+
+/// Convierte un número decimal de JSON (con o sin exponente) a millonésimas.
+/// Los negativos y los valores fuera de rango devuelven cero.
+pub fn decimal_to_micros(text: str) -> u64 {
+    let mant = 0u64
+    let digits = 0u64
+    let shift = 6i64
+    let exp = 0i64
+    let exp_neg = false
+    let in_frac = false
+    let in_exp = false
+    for i in 0..text.len {
+        let b = text.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            let d = (b - 48u8).to_u64()
+            if in_exp {
+                if exp < 100i64 {
+                    exp = exp * 10i64 + d.to_i64()
+                }
+            } else if digits < 12u64 {
+                mant = mant * 10u64 + d
+                if mant > 0u64 {
+                    digits += 1u64
+                }
+                if in_frac {
+                    shift -= 1i64
+                }
+            } else if !in_frac {
+                return 0u64
+            }
+        } else if b == 46u8 {
+            in_frac = true
+        } else if b == 101u8 || b == 69u8 {
+            in_exp = true
+        } else if b == 45u8 {
+            if !in_exp {
+                return 0u64
+            }
+            exp_neg = true
+        }
+    }
+    if exp_neg {
+        shift -= exp
+    } else {
+        shift += exp
+    }
+    if shift > 6i64 {
+        return 0u64
+    }
+    while shift > 0i64 {
+        mant = mant * 10u64
+        shift -= 1i64
+    }
+    while shift < 0i64 && mant > 0u64 {
+        mant = mant / 10u64
+        shift += 1i64
+    }
+    mant
+}
+
+/// Cantidad compacta: `950`, `193,0k`, `1,2M`, `3,8 mil M`.
+pub fn format_count(n: u64) -> str {
+    if n < 1000u64 {
+        return "${n}"
+    }
+    if n < 1000000u64 {
+        let tenths = n / 100u64
+        return "${tenths / 10u64},${tenths % 10u64}k"
+    }
+    if n < 1000000000u64 {
+        let tenths = n / 100000u64
+        return "${tenths / 10u64},${tenths % 10u64}M"
+    }
+    let tenths = n / 100000000u64
+    "${tenths / 10u64},${tenths % 10u64} mil M"
+}
+
+/// Costo en dólares con dos decimales; vacío si no hay costo registrado.
+pub fn format_cost(micros: u64) -> str {
+    if micros == 0u64 {
+        return ""
+    }
+    let cents = micros / 10000u64
+    if cents == 0u64 {
+        return "menos de USD 0,01"
+    }
+    "USD ${cents / 100u64},${(cents % 100u64) / 10u64}${cents % 10u64}"
+}
+
+/// Cantidad con su sustantivo en singular o plural.
+pub fn counted(n: u64, one: str, many: str) -> str {
+    if n == 1u64 { "${n} ${one}" } else { "${n} ${many}" }
+}
+
+/// Contexto usado y el límite con el que se compacta, si se conocen.
+pub fn context_line(tokens: u64, limit: u64) -> str {
+    if tokens == 0u64 {
+        return ""
+    }
+    let used = "contexto ${format_count(tokens)}"
+    if limit == 0u64 { used } else { "${used} de ${format_count(limit)}" }
+}
+
+/// Línea de metadatos del hilo abierto. Omite lo que la sesión no registró.
+pub fn meta_line(meta: ThreadMeta) -> str {
+    let parts = Vec.new<str>()
+    if meta.version > 0u64 {
+        parts.push("formato v${meta.version}")
+    }
+    if meta.forked {
+        parts.push("bifurcada")
+    }
+    if meta.thinking.len > 0u64 {
+        parts.push("razonamiento ${meta.thinking}")
+    }
+    let context = context_line(meta.context_tokens, 0u64)
+    if context.len > 0u64 {
+        parts.push(context)
+    }
+    if meta.output_tokens > 0u64 {
+        parts.push("salida ${format_count(meta.output_tokens)}")
+    }
+    let cost = format_cost(meta.cost_micros)
+    if cost.len > 0u64 {
+        parts.push(cost)
+    }
+    if meta.compactions > 0u64 {
+        parts.push(counted(meta.compactions, "compactación", "compactaciones"))
+    }
+    std.text.join(parts, " · ")
+}
+
+/// Resume la lista de tareas que guarda la sesión: `Plan 5/6 · tarea en curso`.
+/// Cada tarea viene como `N. [estado] texto`; sin tareas devuelve vacío.
+pub fn plan_line(content: str) -> str {
+    let total = 0u64
+    let done = 0u64
+    let current = ""
+    for line in content.lines() {
+        let parts = line.split("] ")
+        if parts.len() > 1u64 && parts[0u64].contains(". [") {
+            total += 1u64
+            if parts[0u64].ends_with("[done") {
+                done += 1u64
+            } else if current.len == 0u64 && parts[0u64].ends_with("[in_progress") {
+                current = parts[1u64].clone()
+            }
+        }
+    }
+    if total == 0u64 {
+        return ""
+    }
+    if current.len == 0u64 {
+        "Plan ${done}/${total}"
+    } else {
+        "Plan ${done}/${total} · ${clean(current, 90u64)}"
+    }
+}
+
+/// Indica si un bloque de razonamiento viene cifrado: un token ASCII largo y sin espacios.
+pub fn is_opaque(text: str) -> bool {
+    if text.len < 80u64 {
+        return false
+    }
+    for i in 0..80u64 {
+        let b = text.byte(i)
+        if b <= 32u8 || b >= 128u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Arma la ficha de sesión a partir de lo leído en la cabecera del transcript.
+pub fn make_info(path: str, file_name: str, id: str, cwd: str, model: str, title: str) -> SessionInfo {
+    let raw_title = short_title(title)
+    let final_title = if raw_title.len == 0u64 { "(sin título)" } else { raw_title.clone() }
+    let final_model = if model.len == 0u64 { "modelo desconocido" } else { model.clone() }
+    let raw_project = basename(cwd)
+    let final_project = if raw_project.len == 0u64 { "sin proyecto" } else { raw_project }
+    let date = date_label(file_name)
+    SessionInfo {
+        path: path.clone(),
+        file_name: file_name.clone(),
+        id: id.clone(),
+        cwd: cwd.clone(),
+        project: final_project,
+        model: final_model,
+        title: final_title,
+        sort_key: file_name.clone(),
+        date_label: date,
+    }
+}

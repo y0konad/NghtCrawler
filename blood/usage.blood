@@ -1,0 +1,350 @@
+/// Uso de tokens por día, sumando todas las sesiones de Pi (las propias y las de subagentes).
+///
+/// El conteo corre en un segundo proceso (`sessions --uso HOME`) para no trabar la ventana: son
+/// cientos de MB. Ese proceso recuerda hasta dónde leyó cada archivo y en cada pedido lee solo lo
+/// nuevo. Responde una línea `día tokens` por día y cierra con `fin día_de_hoy`; los días son
+/// días civiles locales contados desde 1970.
+namespace sessions.usage
+
+const CHUNK_BYTES: u64 = 4194304u64
+const HOUR_NS: i64 = 3600000000000i64
+
+pub struct Summary {
+    /// Ya llegó al menos un conteo completo.
+    pub ready: bool = false
+    pub today: i64 = 0i64
+    pub days: Map<i64, u64> = Map.new<i64, u64>()
+}
+
+/// Lo leído de un archivo hasta ahora.
+priv struct FileUse {
+    /// Última pasada en la que el archivo existía.
+    round: u64
+    offset: u64
+    days: Map<i64, u64>
+}
+
+pub struct Scanner {
+    priv files: Map<str, FileUse>
+    priv round: u64
+    /// Desfase horario de la última hora consultada: evita pedirlo por cada mensaje.
+    priv zone_hour: i64
+    priv zone_ns: i64
+}
+
+pub fn Scanner.new() -> Scanner {
+    Scanner { files: Map.new<str, FileUse>(), round: 0u64, zone_hour: -1i64, zone_ns: 0i64 }
+}
+
+priv fn add_day(mut days: Map<i64, u64>, day: i64, tokens: u64) {
+    let before = days.lookup(day) ?? 0u64
+    days.insert(day, sessions.model.add_capped(before, tokens))
+}
+
+priv fn local_day(mut sc: Scanner, stamp: str) -> Option<i64> needs { std.sys.Clock } {
+    let t: std.time.Timestamp = try { std.time.parse_rfc3339(stamp)? } catch { std.Malformed { .. } => return Option.None }
+    let hour = t.ns / HOUR_NS
+    if hour != sc.zone_hour {
+        sc.zone_ns = zone_of(t)
+        sc.zone_hour = hour
+    }
+    let local = std.time.at_offset(t, sc.zone_ns)
+    Option.Some(std.time.days_from_civil(local.date))
+}
+
+priv fn zone_of(t: std.time.Timestamp) -> i64 needs { std.sys.Clock } {
+    // Sin zona horaria disponible se cuenta en UTC.
+    let ns: i64 = try { std.sys.Clock.zone_offset(t)? } catch { std.sys.IoError { .. } => 0i64 }
+    ns
+}
+
+/// Fecha y tokens de una línea del transcript; `None` si no registra uso.
+pub fn line_usage(line: [u8]) -> Option<(str, u64)> {
+    let mark = std.bytes.of_str("\"usage\":{")
+    if std.bytes.find(line, 0u64, line.len, mark) >= line.len {
+        return Option.None
+    }
+    let got: Option<(str, u64)> = try { read_usage(line)? } catch { std.json.Bad { .. } => Option.None }
+    got
+}
+
+priv fn read_usage(line: [u8]) -> Option<(str, u64)> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let stamp = c.str_or("timestamp", "")?
+    let owner = match c.opt_field("message")? {
+        .Some(msg) => msg
+        .None => c
+    }
+    let .Some(usage) = owner.opt_field("usage")? else { return Option.None }
+    // Igual que Gentle: el total que informó el proveedor y, si falta, la suma de las partes.
+    let total = match usage.opt_u64("totalTokens")? {
+        .Some(n) => n
+        .None => {
+            let sum = 0u64
+            for key in ["input", "output", "cacheRead", "cacheWrite"] {
+                sum = sessions.model.add_capped(sum, usage.opt_u64(key)? ?? 0u64)
+            }
+            sum
+        }
+    }
+    if total == 0u64 || stamp.len == 0u64 { Option.None } else { Option.Some((stamp, total)) }
+}
+
+/// Suma a `use` las líneas completas que se agregaron desde la última lectura.
+priv fn read_tail(mut sc: Scanner, mut use: FileUse, path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let searched = 0u64
+    loop {
+        let n = std.sys.Fs.read_at(fd, use.offset + buf.len(), CHUNK_BYTES, mut buf)?
+        if n == 0u64 {
+            break
+        }
+        let at = 0u64
+        let total = buf.len()
+        let from = searched
+        loop {
+            let end = std.bytes.find_byte(buf.view_of(), from, total, 10u8)
+            if end >= total {
+                break
+            }
+            match line_usage(buf.view_range(at, end)) {
+                .Some((stamp, tokens)) => match local_day(mut sc, stamp) {
+                    .Some(day) => add_day(mut use.days, day, tokens)
+                    .None => ()
+                }
+                .None => ()
+            }
+            at = end + 1u64
+            from = at
+        }
+        buf.consume(at)
+        use.offset += at
+        // Una línea puede medir varios MB (imágenes): lo ya revisado no se vuelve a recorrer.
+        searched = total - at
+    }
+}
+
+/// Recorre las sesiones y devuelve el total por día.
+pub fn Scanner.scan(mut sc: Scanner, home: str) -> Map<i64, u64> needs { std.sys.Fs, std.sys.Clock } {
+    sc.round += 1u64
+    let round = sc.round
+    let out = Map.new<i64, u64>()
+    for path in sessions.parse.collect_paths(home) {
+        let size: u64 = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+        let known = sc.files.shift_remove(path)
+        let use = match move known {
+            // Un archivo más corto que lo leído fue reescrito: se cuenta de nuevo.
+            .Some(prev) => if prev.offset <= size { move prev } else { FileUse { round: round, offset: 0u64, days: Map.new<i64, u64>() } }
+            .None => FileUse { round: round, offset: 0u64, days: Map.new<i64, u64>() }
+        }
+        if use.offset < size {
+            let _ = try {
+                read_tail(mut sc, mut use, path)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+        let days = use.days.keys()
+        for day in days {
+            add_day(mut out, day, use.days.lookup(day) ?? 0u64)
+        }
+        sc.files.insert(path.clone(), move use)
+    }
+    out
+}
+
+/// Atiende pedidos hasta que se cierra la entrada, o sea, hasta que termina la app.
+pub fn serve(home: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let sc = Scanner.new()
+    let input = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let asked: bool = try { input.next_line_bytes()? is .Some(_) } catch {
+            std.sys.IoError { .. } => false
+            std.io.TooLong { .. } => false
+        }
+        if !asked {
+            break
+        }
+        let days = sc.scan(home)
+        let now = std.sys.Clock.wall()
+        let today = std.time.days_from_civil(std.time.at_offset(now, zone_of(now)).date)
+        let text = report(days, today)
+        let sent: bool = try {
+            std.sys.Stdio.write_out(std.bytes.of_str(text))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !sent {
+            break
+        }
+    }
+}
+
+pub fn report(days: Map<i64, u64>, today: i64) -> str {
+    let out = ""
+    for day in days.keys() {
+        let tokens = days.lookup(day) ?? 0u64
+        out.push("${day} ${tokens}\n")
+    }
+    out.push("fin ${today}\n")
+    out
+}
+
+/// Lee respuestas del proceso. `partial` junta los días hasta que llega el cierre, así la
+/// pantalla nunca muestra un total a medio contar.
+pub fn absorb(mut sum: Summary, mut partial: Map<i64, u64>, lines: Vec<str>) {
+    for line in lines {
+        let parts = line.split(" ")
+        if parts.len() != 2u64 {
+            continue
+        }
+        let value: i64 = try { std.text.parse_i64(parts[1u64])? } catch {
+            std.Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        if parts[0u64] == "fin" {
+            sum.days = std.mem.replace<Map<i64, u64>>(mut partial, Map.new<i64, u64>())
+            sum.today = value
+            sum.ready = true
+        } else {
+            let day: i64 = try { std.text.parse_i64(parts[0u64])? } catch {
+                std.Malformed { .. } => continue
+                std.Overflow { .. } => continue
+            }
+            if value > 0i64 {
+                partial.insert(day, value.to_u64())
+            }
+        }
+    }
+}
+
+pub fn on_day(sum: Summary, day: i64) -> u64 {
+    sum.days.lookup(day) ?? 0u64
+}
+
+/// Suma de `[from, to)`.
+pub fn between(sum: Summary, from: i64, to: i64) -> u64 {
+    let out = 0u64
+    for day in sum.days.keys() {
+        if day >= from && day < to {
+            out = sessions.model.add_capped(out, on_day(sum, day))
+        }
+    }
+    out
+}
+
+pub fn total(sum: Summary) -> u64 {
+    let out = 0u64
+    for day in sum.days.keys() {
+        out = sessions.model.add_capped(out, on_day(sum, day))
+    }
+    out
+}
+
+/// Cantidad de días con uso en el período.
+pub fn active_days(sum: Summary, from: i64, to: i64) -> u64 {
+    let out = 0u64
+    for day in sum.days.keys() {
+        if day >= from && day < to && on_day(sum, day) > 0u64 {
+            out += 1u64
+        }
+    }
+    out
+}
+
+/// Racha más larga de días seguidos con uso dentro del período.
+pub fn longest_streak(sum: Summary, from: i64, to: i64) -> u64 {
+    let best = 0u64
+    let run = 0u64
+    for day in from..to {
+        run = if on_day(sum, day) > 0u64 { run + 1u64 } else { 0u64 }
+        if run > best {
+            best = run
+        }
+    }
+    best
+}
+
+priv fn first_day(year: i32, month: std.time.Month) -> i64 {
+    std.time.days_from_civil(std.time.Date { year: year, month: month, day: 1u8 })
+}
+
+/// Primer día del mes y primer día del mes siguiente.
+pub fn month_span(year: i32, month: std.time.Month) -> (i64, i64) {
+    let from = first_day(year, month)
+    (from, from + std.time.days_in_month(year, month).to_i64())
+}
+
+pub fn year_span(year: i32) -> (i64, i64) {
+    (first_day(year, 1u8), first_day(year + 1i32, 1u8))
+}
+
+/// Columna (semana) y fila (lunes = 0) de un día en la grilla anual.
+pub fn grid_cell(day: i64, year: i32) -> (u64, u64) {
+    let (from, _) = year_span(year)
+    let lead = week_row(from)
+    let at = (day - from).to_u64() + lead
+    (at / 7u64, at % 7u64)
+}
+
+/// Día de la semana con lunes = 0. El 1 de enero de 1970 fue jueves.
+pub fn week_row(day: i64) -> u64 {
+    let r = (day + 3i64) % 7i64
+    if r < 0i64 { (r + 7i64).to_u64() } else { r.to_u64() }
+}
+
+/// Menor y mayor uso diario del período, sin contar los días sin uso. `(0, 0)` si no hubo.
+pub fn extremes(sum: Summary, from: i64, to: i64) -> (u64, u64) {
+    let least = 0u64
+    let most = 0u64
+    for day in from..to {
+        let n = on_day(sum, day)
+        if n > 0u64 && (least == 0u64 || n < least) {
+            least = n
+        }
+        if n > most {
+            most = n
+        }
+    }
+    (least, most)
+}
+
+/// Intensidad de 1 (el día de menor uso) a 4 (el de mayor); 0 si no hubo uso. Crece con la raíz
+/// para que un día excepcional no deje a todos los demás en el mínimo.
+pub fn level(tokens: u64, least: u64, most: u64) -> u64 {
+    if tokens == 0u64 {
+        return 0u64
+    }
+    if tokens >= most {
+        return 4u64
+    }
+    if tokens <= least {
+        return 1u64
+    }
+    let share = (tokens - least).to_f64() / (most - least).to_f64()
+    for l in 1..4u64 {
+        if share < (l * l).to_f64() / 16.0 {
+            return l
+        }
+    }
+    4u64
+}
+
+pub fn month_name(month: u8) -> str {
+    let names = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+    if month >= 1u8 && month <= 12u8 { names[(month - 1u8).to_u64()].clone() } else { "" }
+}
+
+/// `viernes 2 de enero · 71,7M tokens`
+pub fn day_line(sum: Summary, day: i64) -> str {
+    let names = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+    let date = std.time.civil_from_days(day)
+    let name = names[week_row(day)]
+    let number = date.day.to_u64()
+    let month = month_name(date.month)
+    let tokens = on_day(sum, day)
+    if tokens == 0u64 {
+        return "${name} ${number} de ${month} · sin uso"
+    }
+    "${name} ${number} de ${month} · ${sessions.model.format_count(tokens)} tokens"
+}
