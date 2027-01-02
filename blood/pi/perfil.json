@@ -1,0 +1,26 @@
+{
+  "modelo": "river/deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "limite_contexto": 250000,
+  "herramientas_desactivadas": [
+    "gentle_design",
+    "gentle_design_comments",
+    "gentle_guide",
+    "claude_design",
+    "gemini_ideas",
+    "mcp__context7__resolve_library_id",
+    "mcp__context7__query_docs",
+    "list_mcp_resources",
+    "list_mcp_resource_templates",
+    "read_mcp_resource",
+    "orchestrator_consult",
+    "orchestrator_send_message",
+    "intercom_read",
+    "mem_capture_passive",
+    "mem_pin",
+    "mem_unpin",
+    "mem_suggest_topic_key",
+    "mem_session_end",
+    "mem_session_finalize"
+  ],
+  "skills_desactivadas": ["gentle-design"]
+}
