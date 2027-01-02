@@ -1,0 +1,7 @@
+Package {
+    name: "sessions"
+    version: "0.1.0"
+    entry: "sessions.main"
+    caps: [.Env, .Fs, .Process, .Clock, .Stdio]
+    deps: [Dep { name: "ui", source: .Path { path: "vendor/ui_pkg" }, allow_ffi: true }]
+}

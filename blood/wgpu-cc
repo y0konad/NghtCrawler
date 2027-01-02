@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Wrapper opcional para compilar más rápido en Linux. Hace dos cosas:
+# - Enlaza con lld si está instalado: es bastante más rápido que el enlazador por defecto.
+# - Quita -fno-gnu-inline-asm, que rechaza el registro ELF .deplibs de versiones
+#   viejas de ui. vendor/ui_pkg/package.blood ya declara las bibliotecas, así que
+#   solo importa si se cambia ese paquete.
+out=()
+for a in "$@"; do
+  if [ "$a" != "-fno-gnu-inline-asm" ]; then out+=("$a"); fi
+done
+if command -v ld.lld >/dev/null; then out=(-fuse-ld=lld "${out[@]}"); fi
+exec clang "${out[@]}"
