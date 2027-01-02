@@ -1,0 +1,68 @@
+/// Tests del buscador de archivos y del armado de adjuntos.
+namespace sessions.files_tests
+
+priv fn hit(path: str) -> sessions.files.Hit {
+    sessions.files.file_hit(path, "/h/u")
+}
+
+test "un archivo elegido se clasifica por extensión y los demás también se aceptan" {
+    let a = hit("/h/u/Descargas/Informe Final.PDF")
+    assert a.name == "Informe Final.PDF"
+    assert a.dir == "~/Descargas"
+    assert a.kind == sessions.files.Kind.Pdf
+    assert hit("/h/u/a.xlsx").kind == sessions.files.Kind.Sheet
+    assert hit("/h/u/a.JPEG").kind == sessions.files.Kind.Image
+    assert hit("/h/u/notas.md").kind == sessions.files.Kind.Other
+}
+
+test "matching pide todas las palabras, lo más reciente primero" {
+    let hits = Vec.new<sessions.files.Hit>()
+    for line in ["10\t/h/u/docs/ventas enero", "30\t/h/u/fotos/Árbol", "20\t/h/u/docs/ventas febrero"] {
+        let .Some(f) = sessions.files.parse_folder(line, "/h/u") else { assert false; return }
+        hits.push(f.clone())
+    }
+    sessions.files.sort_recent(mut hits)
+    assert hits[0].name == "Árbol"
+    assert sessions.files.matching(hits, "", 60u64).len() == 3u64
+    let ventas = sessions.files.matching(hits, "VENTAS docs", 60u64)
+    assert ventas.len() == 2u64
+    assert hits[ventas[0]].name == "ventas febrero"
+    assert sessions.files.matching(hits, "árbol", 60u64).len() == 1u64
+    assert sessions.files.matching(hits, "", 2u64).len() == 2u64
+}
+
+test "el selector del sistema permite varios archivos y empieza en la carpeta del chat" {
+    let args = sessions.files.chooser_args("/h/u/mi app")
+    let all = std.text.join(args, " ")
+    assert all.contains("--file-selection --multiple --separator=\n")
+    assert args[args.len() - 1u64] == "--filename=/h/u/mi app/"
+}
+
+test "los adjuntos van como ruta y las imágenes además como datos" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("sessions_files")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let png = sessions.model.join_path(td.path(), "a.png")
+        std.sys.write_text(png, "Man")?
+        let files = Vec.new<sessions.files.Hit>()
+        files.push(hit("${png}"))
+        files.push(hit("/h/u/b.pdf"))
+        files.push(hit("/no/existe.jpg"))
+        assert sessions.files.with_paths("Mirá", files) == "Mirá\n\nArchivos adjuntos:\n- ${png}\n- /h/u/b.pdf\n- /no/existe.jpg"
+        assert sessions.files.images_json(files) == r#"{"type":"image","data":"TWFu","mimeType":"image/png"}"#
+        assert sessions.files.with_paths("Mirá", Vec.new<sessions.files.Hit>()) == "Mirá"
+    }
+}
+
+test "las carpetas se listan con su ruta y la personal se abrevia" {
+    let args = std.text.join(sessions.files.find_folder_args("/h/u"), " ")
+    assert args.starts_with("/h/u -maxdepth 4")
+    assert args.contains("-type d")
+    let .Some(f) = sessions.files.parse_folder("10\t/h/u/dev/app", "/h/u") else { assert false; return }
+    assert f.name == "app"
+    assert f.dir == "~/dev/app"
+    assert f.path == "/h/u/dev/app"
+    assert f.kind == sessions.files.Kind.Folder
+    assert sessions.files.parse_folder("basura", "/h/u") is .None
+    assert sessions.files.folder_hit("/h/u", 0u64, "/h/u").dir == "~"
+}

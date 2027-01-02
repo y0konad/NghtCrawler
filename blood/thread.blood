@@ -1,0 +1,417 @@
+/// Conversaciones: barra superior, historial guardado, chat en vivo y diálogos de Pi.
+namespace sessions
+
+priv fn draw_topbar(s: State, mut v: ui.View<Msg>, p: Palette, show_home: bool) {
+    let bar_st = v.style(ui.Style { pad: ui.Insets.xy(20.0, 0.0), clip_children: true })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        clip_children: true
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        clip_children: true
+    })
+    v.row("topbar", ui.Box {
+        w: .Fill
+        h: ui.Sizing.Fixed { pt: 56.0 }
+        align: .Center
+        gap: 6.0
+        style: bar_st
+    }) { mut v =>
+        if s.live_open {
+            v.col("heads", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text_box("title", s.live.title, .Fill, ui.Sizing.Fixed { pt: 20.0 }, title_st)
+                v.text_box("sub", live_subtitle(s), .Fill, ui.Sizing.Fixed { pt: 16.0 }, sub_st)
+            }
+            let context = sessions.model.context_line(s.live.meta.context_tokens, s.context_limit)
+            if context.len > 0u64 {
+                v.text_box("context", context, .Hug, ui.Sizing.Fixed { pt: 16.0 }, sub_st)
+            }
+        } else if show_home {
+            v.spacer("gap", .Fill, ui.Sizing.Fixed { pt: 1.0 })
+        } else {
+            let info = s.sessions[opened_index(s)]
+            v.col("heads", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text_box("title", info.title, .Fill, ui.Sizing.Fixed { pt: 20.0 }, title_st)
+                v.text_box("sub", "${info.project} · ${info.date_label} · ${info.model}", .Fill, ui.Sizing.Fixed { pt: 16.0 }, sub_st)
+            }
+        }
+    }
+}
+
+priv fn live_subtitle(s: State) -> str {
+    let place = sessions.model.short_path(s.live.cwd, s.home)
+    let phase = match s.live.phase {
+        .Off => "sin iniciar"
+        .Starting => "iniciando Pi"
+        .Ready => "listo"
+        .Running => "respondiendo"
+        .Failed => "desconectado"
+    }
+    let out = "${place} · ${phase}"
+    if s.live.meta.model.len > 0u64 {
+        out.push(" · ${s.live.meta.model}")
+    }
+    out
+}
+
+/// Estilos de las entradas de un hilo, compartidos por el historial y el chat en vivo.
+@derive(Copy)
+priv struct Skin {
+    user: ui.StyleId
+    asst: ui.StyleId
+    tools: ui.StyleId
+    event: ui.StyleId
+    aside: ui.StyleId
+    card: ui.StyleId
+    badge: ui.StyleId
+    mono: ui.StyleId
+    event_txt: ui.StyleId
+    body: ui.StyleId
+    aside_txt: ui.StyleId
+}
+
+priv fn skin(mut v: ui.View<Msg>, p: Palette) -> Skin {
+    let user_st = v.style(ui.Style { bg: .Some(p.active), radius: 18.0, pad: ui.Insets.xy(16.0, 10.0), clip_children: true })
+    let asst_st = v.style(ui.Style { bg: .Some(p.sidebar), radius: 14.0, pad: ui.Insets.xy(16.0, 12.0), clip_children: true })
+    let tools_st = v.style(ui.Style { bg: .Some(p.sidebar), radius: 8.0, pad: ui.Insets.xy(10.0, 5.0), clip_children: true })
+    let event_st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 2.0), clip_children: true })
+    let aside_st = v.style(ui.Style {
+        border: .Some(p.line)
+        border_w: 1.0
+        radius: 12.0
+        pad: ui.Insets.xy(14.0, 9.0)
+        clip_children: true
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.field_line)
+        border_w: 1.0
+        radius: 12.0
+        pad: ui.Insets.xy(16.0, 12.0)
+        clip_children: true
+    })
+    let badge_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(10.5, ui.FACE_BOLD) })
+    let mono_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(11.5, ui.FACE_MONO) })
+    let event_txt_st = v.style(ui.Style { color: .Some(p.faint), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    let body_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+    let aside_txt_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    Skin {
+        user: user_st
+        asst: asst_st
+        tools: tools_st
+        event: event_st
+        aside: aside_st
+        card: card_st
+        badge: badge_st
+        mono: mono_st
+        event_txt: event_txt_st
+        body: body_st
+        aside_txt: aside_txt_st
+    }
+}
+
+/// Razonamiento plegable: un renglón con su icono que se abre con un clic.
+priv fn draw_thought(mut v: ui.View<Msg>, i: u64, label: str, text: str, unfolded: bool, k: Skin, p: Palette) {
+    let head_st = v.style(ui.Style {
+        bg: .Some(p.bg)
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.active)
+        corners: .Capsule
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let body_st = v.style(ui.Style {
+        bg: .Some(p.bg)
+        border: .Some(p.line)
+        border_w: 1.0
+        radius: 12.0
+        pad: ui.Insets.xy(14.0, 10.0)
+        clip_children: true
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        v.col("line", ui.Box { w: .Fill, h: .Hug, max_w: 820.0, gap: 6.0, align: .Start }) { mut v =>
+            v.row("pensado", ui.Box { w: .Hug, h: ui.Sizing.Fixed { pt: 28.0 }, align: .Center, gap: 7.0, style: head_st }) { mut v =>
+                v.on_click(.ToggleThought { at: i })
+                icon(mut v, "ic", Glyph.Spark, 15.0, if unfolded { p.accent } else { p.muted })
+                v.text_box("lbl", label, .Hug, .Hug, lbl_st)
+                icon(mut v, "abrir", if unfolded { Glyph.Down } else { Glyph.Right }, 12.0, p.faint)
+            }
+            if unfolded {
+                v.col("bubble", ui.Box { w: .Fill, h: .Hug, style: body_st }) { mut v =>
+                    v.text_box("txt", text, .Fill, .Hug, k.aside_txt)
+                }
+            }
+        }
+    }
+}
+
+/// Con `t` o el botón se abren todos; cada bloque además se puede abrir o cerrar por separado.
+priv fn thought_unfolded(s: State, at: u64) -> bool {
+    let flipped = false
+    for i in s.flipped {
+        if i == at {
+            flipped = true
+        }
+    }
+    s.show_thinking != flipped
+}
+
+priv fn draw_entry(s: State, mut v: ui.View<Msg>, i: u64, e: sessions.model.Entry, k: Skin, p: Palette) {
+    if e.kind is sessions.model.EntryKind.Thinking {
+        draw_thought(mut v, i, "Razonamiento", e.text, thought_unfolded(s, i), k, p)
+        return
+    }
+    let is_user = e.kind is sessions.model.EntryKind.User
+    let is_asst = e.kind is sessions.model.EntryKind.Assistant
+    let is_tools = e.kind is sessions.model.EntryKind.Tools
+    let is_event = e.kind is sessions.model.EntryKind.Event
+    let is_card = e.kind is sessions.model.EntryKind.Summary || e.kind is sessions.model.EntryKind.Note
+    let bubble_st = if is_user {
+        k.user
+    } else if is_asst {
+        k.asst
+    } else if is_tools {
+        k.tools
+    } else if is_event {
+        k.event
+    } else if is_card {
+        k.card
+    } else {
+        k.aside
+    }
+    let label_st = if is_tools { k.mono } else if is_event { k.event_txt } else { k.badge }
+    let text_st = if is_user || is_asst { k.body } else { k.aside_txt }
+    let side = if is_user {
+        ui.Align.End
+    } else if is_event {
+        ui.Align.Center
+    } else {
+        ui.Align.Start
+    }
+    let bubble_w = if is_user || is_tools || is_event { ui.Sizing.Hug } else { ui.Sizing.Fill }
+    let bubble_max: f32 = if is_user { 600.0 } else { 820.0 }
+    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+        v.col("line", ui.Box { w: .Fill, h: .Hug, max_w: 820.0, align: side }) { mut v =>
+            v.col("bubble", ui.Box {
+                w: bubble_w
+                h: .Hug
+                max_w: bubble_max
+                gap: 4.0
+                style: bubble_st
+            }) { mut v =>
+                v.text_box("lbl", e.label, .Fill, .Hug, label_st)
+                if e.text.len > 0u64 {
+                    v.text_box("txt", e.text, .Fill, .Hug, text_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_thread(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let info = s.sessions[opened_index(s)]
+
+    let back_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        hover_bg: .Some(p.active)
+        pressed_bg: .Some(p.active)
+        border: .Some(p.line)
+        border_w: 1.0
+        corners: .Capsule
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let back_txt_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    let meta_st = v.style(ui.Style {
+        color: .Some(p.faint)
+        font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Right)
+        clip_children: true
+    })
+    let plan_st = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        clip_children: true
+    })
+    let error_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+    let empty_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    let thread_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 6.0) })
+    let k = skin(mut v, p)
+
+    v.col("thread_view", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 8.0
+        align: .Center
+        pad: ui.Insets { left: 24.0, top: 4.0, right: 24.0, bottom: 4.0 }
+    }) { mut v =>
+        v.row("thread_head", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 30.0 }, align: .Center, gap: 12.0 }) { mut v =>
+            v.row("back", ui.Box { w: .Hug, h: .Fill, align: .Center, style: back_st }) { mut v =>
+                v.on_click(.Back)
+                v.text_box("back_lbl", "← Inicio", .Hug, .Hug, back_txt_st)
+            }
+            v.text_box("meta", sessions.model.meta_line(s.meta), .Fill, ui.Sizing.Fixed { pt: 16.0 }, meta_st)
+        }
+
+        if s.meta.plan.len > 0u64 {
+            v.text_box("plan", s.meta.plan, .Fill, ui.Sizing.Fixed { pt: 18.0 }, plan_st)
+        }
+        if s.thread_error.len > 0u64 {
+            v.text_box("thread_err", s.thread_error, .Fill, .Hug, error_st)
+        }
+
+        v.scroll(info.path.clone(), ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: thread_st }) { mut v =>
+            if s.entries.len() == 0u64 {
+                v.text_box("thread_empty", "Esta sesión no tiene mensajes visibles.", .Fill, .Hug, empty_st)
+            }
+            for i in 0..s.entries.len() {
+                draw_entry(s, mut v, i, s.entries[i], k, p)
+            }
+        }
+        draw_dock(s, mut v, p, "Seguí esta conversación con Pi")
+    }
+}
+
+priv fn option_button(mut v: ui.View<Msg>, i: u64, label: str, p: Palette, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.active)
+        hover_bg: .Some(p.field_line)
+        pressed_bg: .Some(p.field_line)
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    let txt_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, align: .Center, style: st }) { mut v =>
+        v.text_box("lbl", label, .Fill, .Hug, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+/// Tarjeta con el diálogo que Pi está esperando: permiso, opciones o texto libre.
+priv fn draw_ask(s: State, mut v: ui.View<Msg>, p: Palette, a: sessions.chat.Ask) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.accent)
+        border_w: 1.0
+        radius: 16.0
+        pad: ui.Insets.all(16.0)
+        clip_children: true
+    })
+    let title_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let msg_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    let reply_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        hover_bg: .Some(p.sidebar)
+        pressed_bg: .Some(p.sidebar)
+        color: .Some(p.text)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+    })
+    let list_st = v.style(ui.Style { pad: ui.Insets.all(0.0) })
+    v.col("ask", ui.Box { w: .Fill, h: .Hug, max_w: 820.0, gap: 10.0, style: card_st }) { mut v =>
+        v.text_box("title", sessions.model.clean_text(a.title, 1200u64), .Fill, .Hug, title_st)
+        if a.message.len > 0u64 {
+            v.text_box("msg", sessions.model.clean_text(a.message, 1200u64), .Fill, .Hug, msg_st)
+        }
+        if a.method == "select" {
+            // Con muchas opciones la lista se desplaza en lugar de tapar la conversación.
+            let shown = if a.options.len() > 6u64 { 6u64 } else { a.options.len() }
+            v.scroll("options", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: shown.to_f32() * 42.0 }, gap: 6.0, style: list_st }) { mut v =>
+                for i in 0..a.options.len() {
+                    option_button(mut v, i, a.options[i], p, Msg.AnswerValue { id: a.id.clone(), value: a.options[i].clone() })
+                }
+            }
+        } else if a.method == "input" || a.method == "editor" {
+            v.text_field("reply", "Escribí tu respuesta", s.reply,
+                ui.FieldSpec { h: ui.Sizing.Fixed { pt: 32.0 }, style: reply_st }, reply_changed)
+            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                match ev.kind {
+                    .Focus => .Send(.DraftFocus)
+                    .Blur => .Send(.DraftBlur)
+                    _ => .Pass
+                }
+            })
+        }
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            if a.method == "confirm" {
+                text_button(mut v, "si", "Sí, permitir", p.active, p, Msg.AnswerConfirm { id: a.id.clone(), yes: true })
+                text_button(mut v, "no", "No", p.surface, p, Msg.AnswerConfirm { id: a.id.clone(), yes: false })
+            } else {
+                if a.method != "select" {
+                    text_button(mut v, "enviar", "Responder", p.active, p, Msg.AnswerSubmit { id: a.id.clone() })
+                }
+                text_button(mut v, "cancelar", "Cancelar", p.surface, p, Msg.AnswerCancel { id: a.id.clone() })
+            }
+        }
+    }
+}
+
+priv fn draw_live(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let thread_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 6.0) })
+    let error_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+    let note_st = v.style(ui.Style {
+        color: .Some(p.faint)
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        clip_children: true
+    })
+    let k = skin(mut v, p)
+
+    v.col("live_view", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 8.0
+        align: .Center
+        pad: ui.Insets { left: 24.0, top: 4.0, right: 24.0, bottom: 4.0 }
+    }) { mut v =>
+        v.scroll("hilo", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: thread_st }) { mut v =>
+            for i in 0..s.live.entries.len() {
+                draw_entry(s, mut v, i, s.live.entries[i], k, p)
+            }
+            let at = s.live.entries.len()
+            if s.live.thought.trim().len > 0u64 {
+                let doing = if s.live.text.len == 0u64 { "Razonando" } else { "Razonamiento" }
+                draw_thought(mut v, at, doing, s.live.thought, thought_unfolded(s, at), k, p)
+            }
+            if s.live.text.trim().len > 0u64 {
+                draw_entry(s, mut v, at + 1u64, sessions.model.Entry { kind: .Assistant, label: "ASISTENTE", text: s.live.text.clone() }, k, p)
+            }
+            for i in 0..s.live.pending.len() {
+                draw_entry(s, mut v, at + 2u64 + i, sessions.model.Entry { kind: .User, label: "VOS", text: s.live.pending[i].clone() }, k, p)
+            }
+        }
+        v.col("footer", ui.Box { w: .Fill, h: .Hug, max_w: 820.0, gap: 6.0 }) { mut v =>
+            if s.live.error.len > 0u64 {
+                v.text_box("error", s.live.error, .Fill, .Hug, error_st)
+            }
+            let doing = live_activity(s)
+            if doing.len > 0u64 {
+                v.text_box("activity", doing, .Fill, ui.Sizing.Fixed { pt: 16.0 }, note_st)
+            } else if s.live.notice.len > 0u64 {
+                v.text_box("notice", s.live.notice, .Fill, ui.Sizing.Fixed { pt: 16.0 }, note_st)
+            }
+            if s.live.asks.len() > 0u64 {
+                draw_ask(s, mut v, p, s.live.asks[0u64])
+            }
+        }
+        draw_dock(s, mut v, p, "Escribile a Pi")
+    }
+}
+
+/// Qué está haciendo Pi, para que una espera larga no parezca un cuelgue.
+priv fn live_activity(s: State) -> str {
+    if s.live.asks.len() > 0u64 {
+        return "Pi espera tu respuesta"
+    }
+    if s.live.phase == sessions.chat.Phase.Starting {
+        return "Iniciando Pi"
+    }
+    if s.live.activity.len > 0u64 {
+        return s.live.activity.clone()
+    }
+    if s.live.phase == sessions.chat.Phase.Running && s.live.text.len == 0u64 {
+        return "Pensando"
+    }
+    ""
+}
