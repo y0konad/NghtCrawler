@@ -1,0 +1,1406 @@
+/// Tests de integración livianos para el estado y la UI de la app.
+namespace sessions.app_tests
+
+priv fn write3(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = sessions.model.join_path(home, ".pi/agent/sessions/--home-u-proj--")
+    std.sys.Fs.make_dir_all(dir)?
+    for name in ["proj-uno", "proj-dos", "proj-tres", "proj-ag"] {
+        std.sys.Fs.make_dir_all(sessions.model.join_path(home, name))?
+    }
+    let names = Vec.new<str>()
+    for name in ["proj-tres", "proj-dos", "proj-uno"] {
+        names.push(name.clone())
+    }
+    save_list(home, "2026-01-01T00-00-00-000Z", names)?
+    let f1 = sessions.model.join_path(dir, "2026-12-30T10-00-00-000Z_uno.jsonl")
+    let f2 = sessions.model.join_path(dir, "2026-12-31T10-00-00-000Z_dos.jsonl")
+    let f3 = sessions.model.join_path(dir, "2027-01-01T10-00-00-000Z_tres.jsonl")
+    std.sys.write_text(f1, "{\"type\":\"session\",\"id\":\"uno\",\"cwd\":\"${home}/proj-uno\"}\n{\"type\":\"model_change\",\"modelId\":\"modelo-1\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Charla uno\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Respuesta uno\"}]}}\n")?
+    std.sys.write_text(f2, "{\"type\":\"session\",\"id\":\"dos\",\"cwd\":\"${home}/proj-dos\"}\n{\"type\":\"model_change\",\"modelId\":\"modelo-2\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Charla dos\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Respuesta dos\"}]}}\n")?
+    std.sys.write_text(f3, "{\"type\":\"session\",\"id\":\"tres\",\"cwd\":\"${home}/proj-tres\"}\n{\"type\":\"model_change\",\"modelId\":\"modelo-3\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Charla tres\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"pensamiento privado\"},{\"type\":\"text\",\"text\":\"Respuesta tres\"}]}}\n")?
+}
+
+priv fn run_bytes(decl: ui.engine.Decl, run: ui.engine.TextRun, text: str) -> bool {
+    if run.byte_len.to_u64() != text.len {
+        return false
+    }
+    let off = run.byte_off.to_u64()
+    for i in 0..text.len {
+        if decl.bytes[off + i] != text.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scene_has_text(sh: ui.Window, vw: ui.Scene<sessions.Msg>, needle: str) -> bool {
+    let found = false
+    for run in sh.core.fb.runs {
+        if run_bytes(vw.slab.v.decl, run, needle) {
+            found = true
+        }
+    }
+    found
+}
+
+/// Escribe la lista de workspaces de la app con carpetas de `home`.
+priv fn save_list(home: str, since: str, names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = sessions.model.join_path(home, ".local/share/sesiones-pi")
+    std.sys.Fs.make_dir_all(dir)?
+    let text = "{\"since\":\"${since}\"}\n"
+    for name in names {
+        text.push("{\"path\":\"${home}/${name}\"}\n")
+    }
+    std.sys.write_text(sessions.model.join_path(dir, "workspaces.jsonl"), text)?
+}
+
+/// Aplica un mensaje y vuelve a dibujar.
+priv fn act(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Window, move msg: sessions.Msg) needs { std.sys.Fs } {
+    provide { std.sys.SystemFs } {
+        ui.dispatch_with(mut w, mut st, move msg, sessions.draw, |mut s, move m, move cmds| {
+            sessions.handle(mut s, move m, move cmds)
+        })
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+    }
+}
+
+/// Simula una entrada del usuario y vuelve a dibujar.
+priv fn press(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Window, ev: ui.Input) needs { std.sys.Fs } {
+    provide { std.sys.SystemFs } {
+        w.input_with(mut st, ev, sessions.draw, |mut s, move m, move cmds| {
+            sessions.handle(mut s, move m, move cmds)
+        })
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+    }
+}
+
+priv fn write(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Window, text: str) needs { std.sys.Fs } {
+    for d in std.text.chars(text) {
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: d } })
+    }
+}
+
+/// Simula que el selector del sistema se cerró con esas rutas elegidas.
+priv fn choose(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Window, paths: [str]) needs { std.sys.Fs } {
+    let lines = Vec.new<str>()
+    for p in paths {
+        lines.push(p.clone())
+    }
+    act(mut w, mut st, mut sh, sessions.Msg.Chosen { lines: move lines, ended: true })
+}
+
+/// Clic del puntero en el punto dado.
+priv fn click(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Window, x: f32, y: f32) needs { std.sys.Fs } {
+    press(mut w, mut st, mut sh, ui.Input.Down { x: x, y: y })
+    press(mut w, mut st, mut sh, ui.Input.Up { x: x, y: y })
+}
+
+priv fn engine(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Window, line: str) needs { std.sys.Fs } {
+    let lines = Vec.new<str>()
+    lines.push(line.clone())
+    act(mut w, mut st, mut sh, sessions.Msg.EngineLines { lines: move lines })
+}
+
+priv fn sidebar() -> ui.Id {
+    ui.key("root").child("body").child("barra").child("sidebar")
+}
+
+priv fn screen(name: str) -> ui.Id {
+    ui.key("root").child("body").child("main").child(name)
+}
+
+const READY: str = r#"{"id":"estado","type":"response","command":"get_state","success":true,"data":{"model":{"id":"modelo-a"},"thinkingLevel":"high","sessionFile":"/s/nueva.jsonl"}}"#
+
+test "el inicio muestra saludo, modo, totales y workspaces, sin lo que se quitó" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_inicio")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        assert st.sessions.len() == 3u64
+        assert st.sessions[0].title == "Charla tres"
+        assert st.workspaces.len() == 3u64
+        assert scene_has_text(sh, w, "Sesiones Pi")
+        assert scene_has_text(sh, w, "Inicio")
+        assert scene_has_text(sh, w, "Workspaces")
+        assert scene_has_text(sh, w, "proj-tres")
+        assert scene_has_text(sh, w, "Charla tres")
+        assert scene_has_text(sh, w, "proj-uno")
+        assert scene_has_text(sh, w, "¿Volvemos a codear?")
+        assert scene_has_text(sh, w, "Preguntá lo que quieras")
+        assert scene_has_text(sh, w, "Normal")
+        assert scene_has_text(sh, w, "Pi va a trabajar en ${sessions.model.workspace_name(home)}")
+        assert scene_has_text(sh, w, "3 sesiones · 3 workspaces")
+        assert scene_has_text(sh, w, "Uso de tokens")
+        assert scene_has_text(sh, w, "Contando")
+        assert !scene_has_text(sh, w, "Charla uno")
+        assert !scene_has_text(sh, w, "Recientes")
+        assert !scene_has_text(sh, w, "Proyectos")
+        assert !scene_has_text(sh, w, "Buscar conversaciones")
+        assert !scene_has_text(sh, w, "Abrir la más reciente")
+        assert !scene_has_text(sh, w, "Mostrar razonamiento")
+        assert !scene_has_text(sh, w, "Pensar")
+        assert !scene_has_text(sh, w, "↑↓ elegir · Enter abrir · / buscar · t razonamiento · r recargar · Esc salir")
+        assert !scene_has_text(sh, w, "Enter enviar · Esc dejar de escribir")
+    }
+}
+
+test "un workspace se despliega, abre una charla y vuelve al inicio" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_workspaces")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let uno = sidebar().child("workspaces").index(2)
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: uno.child("head") })
+        assert scene_has_text(sh, w, "Charla uno")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: uno.child("rows").child("2026-12-30T10-00-00-000Z_uno.jsonl") })
+        assert st.open_path.ends_with("uno.jsonl")
+        assert scene_has_text(sh, w, "← Inicio")
+        assert scene_has_text(sh, w, "Respuesta uno")
+        assert !scene_has_text(sh, w, "¿Volvemos a codear?")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: uno.child("head").child("historial") })
+        assert !scene_has_text(sh, w, "Ver 1 más")
+        assert st.expanded.len() == 1u64
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("thread_view").child("thread_head").child("back") })
+        assert sessions.at_home(st)
+        assert scene_has_text(sh, w, "Uso de tokens")
+    }
+}
+
+test "el más de un workspace empieza un chat en esa carpeta" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_nuevo_en")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("workspaces").index(1).child("head").child("nuevo") })
+        assert scene_has_text(sh, w, "Pi va a trabajar en ~/proj-dos")
+        assert st.expanded.len() == 1u64
+        assert w.focused() == sessions.draft_field_id(st)
+        write(mut w, mut st, mut sh, "hola")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        let .Some(launch) = st.live.launch else { assert false; return }
+        assert launch.cwd == "${home}/proj-dos"
+        assert launch.session == ""
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("inicio") })
+        assert st.workspace is .None
+    }
+}
+
+test "un workspace con muchas charlas muestra ocho y el resto a pedido" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_ver_mas")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let dir = sessions.model.join_path(home, ".pi/agent/sessions/--home-u-proj--")
+        for i in 10..20u64 {
+            std.sys.write_text(sessions.model.join_path(dir, "2027-01-02T10-${i}-00-000Z_n${i}.jsonl"), "{\"type\":\"session\",\"id\":\"n\",\"cwd\":\"${home}/proj-tres\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Nueva ${i}\"}}\n")?
+        }
+        act(mut w, mut st, mut sh, sessions.Msg.Reload)
+        assert scene_has_text(sh, w, "Nueva 19")
+        assert scene_has_text(sh, w, "Nueva 12")
+        assert scene_has_text(sh, w, "Ver 3 más")
+        assert !scene_has_text(sh, w, "Nueva 11")
+        act(mut w, mut st, mut sh, sessions.Msg.ShowAll { key: "${home}/proj-tres" })
+        assert scene_has_text(sh, w, "Nueva 11")
+        assert scene_has_text(sh, w, "Charla tres")
+        assert !scene_has_text(sh, w, "Ver 3 más")
+    }
+}
+
+test "las sesiones de subagentes cuentan pero no aparecen como charlas" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_agentes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let agents = sessions.model.join_path(home, ".pi/agent/gentle-agents/sessions")
+        std.sys.Fs.make_dir_all(agents)?
+        std.sys.write_text(sessions.model.join_path(agents, "2027-01-02T09-00-00-000Z_ag.jsonl"), "{\"type\":\"session\",\"id\":\"ag\",\"cwd\":\"${home}/proj-ag\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Agente\"}}\n")?
+        std.sys.Fs.remove(sessions.model.join_path(home, "proj-uno"))?
+        act(mut w, mut st, mut sh, sessions.Msg.Reload)
+        assert scene_has_text(sh, w, "2 sesiones · 2 workspaces")
+        assert st.workspaces.len() == 2u64
+        assert !scene_has_text(sh, w, "proj-ag")
+        assert !scene_has_text(sh, w, "proj-uno")
+    }
+}
+
+test "el modo se elige desde el campo y se pide al empezar el chat" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_modo")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("composer").child("modo") })
+        assert !scene_has_text(sh, w, "Auto")
+        assert scene_has_text(sh, w, "Yolo")
+        assert scene_has_text(sh, w, "Super Yolo")
+        assert scene_has_text(sh, w, "Pregunta antes de las acciones sensibles.")
+        assert !scene_has_text(sh, w, "Uso de tokens")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("panel").child("centro").child("paneles").child("modos").child("lista").child("yolo") })
+        assert st.mode == "yolo"
+        assert !st.modes_open
+        assert scene_has_text(sh, w, "Yolo")
+        assert scene_has_text(sh, w, "Uso de tokens")
+        assert !scene_has_text(sh, w, "Super Yolo")
+        write(mut w, mut st, mut sh, "a")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        engine(mut w, mut st, mut sh, READY)
+        assert st.live.outbox[st.live.outbox.len() - 1u64].contains("/gentle:mode yolo")
+        assert st.live.phase == sessions.chat.Phase.Starting
+        engine(mut w, mut st, mut sh, r#"{"type":"extension_ui_request","id":"s","method":"setStatus","statusKey":"gentle:mode","statusText":"Permissions: NORMAL"}"#)
+        assert st.mode == "yolo"
+        engine(mut w, mut st, mut sh, r#"{"id":"modo","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#)
+        assert st.mode == "normal"
+        assert st.draft.value == "a"
+        assert scene_has_text(sh, w, "No se pudo activar el modo yolo. El mensaje no se envió.")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("live_view").child("composer").child("modo") })
+        let .Some(panel) = w.rect_of(screen("live_view").child("panel").child("modos")) else { assert false; return }
+        let .Some(field) = w.rect_of(screen("live_view").child("composer")) else { assert false; return }
+        assert panel.x == field.x
+        assert panel.w == field.w
+        assert panel.y + panel.h <= field.y
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("live_view").child("panel").child("modos").child("lista").child("super-yolo") })
+        assert st.live.outbox[st.live.outbox.len() - 1u64].contains("/gentle:mode super-yolo")
+    }
+}
+
+test "el más del campo abre el selector del sistema y adjunta varios archivos" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_adjuntar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        for name in ["informe.pdf", "ventas.xlsx", "notas.md"] {
+            std.sys.write_text(sessions.model.join_path(home, name), "x")?
+        }
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("composer").child("mas") })
+        assert st.browse_ask
+        assert st.browsing
+        st.browse_ask = false
+        // Con el selector abierto no se abre otro.
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("composer").child("mas") })
+        assert !st.browse_ask
+        choose(mut w, mut st, mut sh, ["${home}/informe.pdf", "${home}/ventas.xlsx", "${home}/no-existe.pdf", "${home}"])
+        assert !st.browsing
+        assert st.attached.len() == 2u64
+        assert w.focused() == sessions.draft_field_id(st)
+        assert scene_has_text(sh, w, "informe.pdf")
+        assert scene_has_text(sh, w, "ventas.xlsx")
+        choose(mut w, mut st, mut sh, ["${home}/informe.pdf", "${home}/notas.md"])
+        assert st.attached.len() == 3u64
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("adjuntos").index(0).index(0).child("quitar") })
+        assert st.attached.len() == 2u64
+        assert st.attached[0].name == "ventas.xlsx"
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert st.attached.len() == 0u64
+        assert st.live.title == "ventas.xlsx"
+        assert st.live.pending[0] == "Archivos adjuntos:\n- ${home}/ventas.xlsx\n- ${home}/notas.md"
+    }
+}
+
+test "cancelar el selector no cambia nada y si falta el programa se avisa" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_cancelar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        act(mut w, mut st, mut sh, sessions.Msg.Browse)
+        choose(mut w, mut st, mut sh, [])
+        assert !st.browsing
+        assert st.attached.len() == 0u64
+        assert st.draft_error == ""
+        act(mut w, mut st, mut sh, sessions.Msg.Browse)
+        choose(mut w, mut st, mut sh, [sessions.files.NO_CHOOSER])
+        assert !st.browsing
+        assert scene_has_text(sh, w, "No se pudo abrir el selector de archivos: falta instalar zenity.")
+    }
+}
+
+test "el uso de tokens muestra día, mes y año, y cambia de período" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_uso")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let today = std.time.days_from_civil(std.time.Date { year: 2027i32, month: 1u8, day: 2u8 })
+        let lines = Vec.new<str>()
+        lines.push("${today} 71000000")
+        lines.push("${today - 1i64} 20000000")
+        lines.push("${today - 2i64} 5000000")
+        lines.push("fin ${today}")
+        act(mut w, mut st, mut sh, sessions.Msg.Start)
+        assert st.usage_ask
+        st.usage_busy = true
+        act(mut w, mut st, mut sh, sessions.Msg.UsageLines { lines: move lines })
+        assert !st.usage_busy
+        assert scene_has_text(sh, w, "Hoy")
+        assert scene_has_text(sh, w, "71,0M")
+        assert scene_has_text(sh, w, "Este mes")
+        assert scene_has_text(sh, w, "91,0M")
+        assert scene_has_text(sh, w, "Total")
+        assert scene_has_text(sh, w, "2027")
+        assert scene_has_text(sh, w, "Ene")
+        assert scene_has_text(sh, w, "Dic")
+        assert scene_has_text(sh, w, "Lun")
+        assert scene_has_text(sh, w, "Mín. 20,0M")
+        assert scene_has_text(sh, w, "Máx. 71,0M")
+        assert !scene_has_text(sh, w, "Contando")
+        assert !scene_has_text(sh, w, "91,0M tokens")
+        act(mut w, mut st, mut sh, sessions.Msg.UsageHover { day: today })
+        assert scene_has_text(sh, w, "sábado 2 de enero · 71,0M tokens")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("panel").child("resto").child("uso").child("cabeza").child("control").child("antes") })
+        assert scene_has_text(sh, w, "2026")
+        assert !scene_has_text(sh, w, "2027")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("panel").child("resto").child("uso").child("cabeza").child("control").child("ver_mes") })
+        assert scene_has_text(sh, w, "ene 2027")
+        assert scene_has_text(sh, w, "31")
+        assert scene_has_text(sh, w, "Mín. 20,0M")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("panel").child("resto").child("uso").child("cabeza").child("control").child("antes") })
+        assert scene_has_text(sh, w, "dic 2026")
+        let (from, to) = sessions.usage_span(st)
+        assert to - from == 31i64
+        assert from + 31i64 == today - 1i64
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("panel").child("resto").child("uso").child("cabeza").child("plegar") })
+        assert !scene_has_text(sh, w, "dic 2026")
+        assert scene_has_text(sh, w, "71,0M")
+        act(mut w, mut st, mut sh, sessions.Msg.UsageFailed)
+        assert scene_has_text(sh, w, "71,0M")
+    }
+}
+
+test "el razonamiento se despliega por bloque o todo junto" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_razonar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: st.sessions[0].path.clone() })
+        assert scene_has_text(sh, w, "Razonamiento")
+        assert scene_has_text(sh, w, "Respuesta tres")
+        assert !scene_has_text(sh, w, "pensamiento privado")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("thread_view").child(st.open_path).index(1).child("line").child("pensado") })
+        assert scene_has_text(sh, w, "pensamiento privado")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("thread_view").child(st.open_path).index(1).child("line").child("pensado") })
+        assert !scene_has_text(sh, w, "pensamiento privado")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("thread_view").child("composer").child("razonar") })
+        assert scene_has_text(sh, w, "pensamiento privado")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 't' } })
+        assert !scene_has_text(sh, w, "pensamiento privado")
+    }
+}
+
+test "escribir y Enter empieza un chat que se ve en vivo y se detiene con Escape" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_chat")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        write(mut w, mut st, mut sh, "tr")
+        assert st.draft.value == "tr"
+        assert !st.show_thinking
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert st.live_open
+        assert st.draft.value == ""
+        let .Some(launch) = st.live.launch else { assert false; return }
+        assert launch.cwd == home
+        assert scene_has_text(sh, w, "Iniciando Pi")
+        assert scene_has_text(sh, w, "tr")
+        assert w.focused() == sessions.draft_field_id(st)
+        engine(mut w, mut st, mut sh, READY)
+        engine(mut w, mut st, mut sh, r#"{"type":"agent_start"}"#)
+        engine(mut w, mut st, mut sh, r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"tr"}]}}"#)
+        engine(mut w, mut st, mut sh, r#"{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"reservado"}}"#)
+        assert scene_has_text(sh, w, "Razonando")
+        assert !scene_has_text(sh, w, "reservado")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sessions.live_scroll_id().index(1).child("line").child("pensado") })
+        assert scene_has_text(sh, w, "reservado")
+        engine(mut w, mut st, mut sh, r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hola mundo"}}"#)
+        assert scene_has_text(sh, w, "Hola mundo")
+        assert scene_has_text(sh, w, "~ · respondiendo · modelo-a")
+        assert st.live.pending.len() == 0u64
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+        assert !st.draft_focused
+        assert st.live.phase == sessions.chat.Phase.Running
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+        assert st.live.outbox[st.live.outbox.len() - 1u64] == "{\"type\":\"abort\"}"
+        assert !w.quit
+    }
+}
+
+test "seguir una charla guardada conserva lo anterior y queda a mano en su workspace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_seguir")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: st.sessions[0].path.clone() })
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        write(mut w, mut st, mut sh, "a")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        let .Some(launch) = st.live.launch else { assert false; return }
+        assert launch.cwd == "${home}/proj-tres"
+        assert launch.session.ends_with("tres.jsonl")
+        assert st.live.entries.len() == 3u64
+        assert scene_has_text(sh, w, "Respuesta tres")
+        act(mut w, mut st, mut sh, sessions.Msg.Home)
+        assert !st.live_open
+        write(mut w, mut st, mut sh, "b")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert !st.live_open
+        assert st.draft.value == "b"
+        assert scene_has_text(sh, w, "Pi está respondiendo en otro chat. Esperá a que termine o detenelo.")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("workspaces").index(0).child("head") })
+        assert st.expanded.len() == 0u64
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("workspaces").index(0).child("rows").child("en_curso") })
+        assert st.live_open
+    }
+}
+
+test "un permiso de Pi se muestra y se responde con un clic" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_permiso")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        write(mut w, mut st, mut sh, "a")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        engine(mut w, mut st, mut sh, READY)
+        engine(mut w, mut st, mut sh, r#"{"type":"agent_start"}"#)
+        engine(mut w, mut st, mut sh, r#"{"type":"extension_ui_request","id":"p1","method":"select","title":"¿Ejecutar rm?","options":["Permitir","Bloquear"]}"#)
+        assert scene_has_text(sh, w, "¿Ejecutar rm?")
+        assert scene_has_text(sh, w, "Bloquear")
+        assert scene_has_text(sh, w, "Pi espera tu respuesta")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("live_view").child("footer").child("ask").child("options").index(1) })
+        assert st.live.asks.len() == 0u64
+        assert st.live.outbox[st.live.outbox.len() - 1u64] == "{\"type\":\"extension_ui_response\",\"id\":\"p1\",\"value\":\"Bloquear\"}"
+    }
+}
+
+test "el chat muestra el contexto usado y lo olvida al compactar" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_contexto")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        st.context_limit = 250000u64
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        write(mut w, mut st, mut sh, "a")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        engine(mut w, mut st, mut sh, READY)
+        engine(mut w, mut st, mut sh, r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hola"}],"usage":{"input":1000,"output":0,"cacheRead":119000,"cacheWrite":0,"totalTokens":120000}}}"#)
+        assert scene_has_text(sh, w, "contexto 120,0k de 250,0k")
+        engine(mut w, mut st, mut sh, r#"{"type":"compaction_end","reason":"threshold","result":{"summary":"lo anterior","tokensBefore":250100},"aborted":false}"#)
+        assert w.rect_of(screen("topbar").child("context")) is .None
+    }
+}
+
+test "el chat baja solo con el texto nuevo y respeta a quien subió a leer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_scroll")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        write(mut w, mut st, mut sh, "a")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        for i in 0..60u64 {
+            st.live.entries.push(sessions.model.Entry { kind: .Assistant, label: "ASISTENTE", text: "respuesta ${i}" })
+        }
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let end = sessions.follow_end(mut w, 0.0)
+        assert end > 0.0
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        assert w.scroll_of(sessions.live_scroll_id()) == end
+        let _ = w.eph.scroll_by(sessions.live_scroll_id(), -500.0, end, 0u64)
+        st.live.entries.push(sessions.model.Entry { kind: .Assistant, label: "ASISTENTE", text: "otra" })
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let later = sessions.follow_end(mut w, end)
+        assert later > end
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        assert w.scroll_of(sessions.live_scroll_id()) == end - 500.0
+    }
+}
+
+test "cada 5 segundos se relee la lista, la charla abierta y el uso" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_refresco")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        act(mut w, mut st, mut sh, sessions.Msg.Start)
+        assert st.refresh_armed
+        let uno = st.sessions[2].path.clone()
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: uno.clone() })
+        st.usage_ask = false
+        let dir = sessions.model.join_path(home, ".pi/agent/sessions/--home-u-proj--")
+        std.sys.write_text(sessions.model.join_path(dir, "2027-01-02T10-00-00-000Z_cuatro.jsonl"), "{\"type\":\"session\",\"id\":\"cuatro\",\"cwd\":\"${home}/proj-tres\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Charla cuatro\"}}\n")?
+        let before = std.sys.Fs.read_text(uno)?
+        std.sys.write_text(uno, "${before}{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Entrada nueva\"}]}}\n")?
+        press(mut w, mut st, mut sh, ui.Input.Tick { now_ns: 5_000_000_000u64 })
+        assert st.usage_ask
+        assert st.sessions.len() == 4u64
+        assert st.open_path == uno
+        assert scene_has_text(sh, w, "Charla cuatro")
+        assert scene_has_text(sh, w, "Entrada nueva")
+    }
+}
+
+test "borrar la charla abierta y recargar vuelve al inicio" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_borrada")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: st.sessions[0].path.clone() })
+        std.sys.Fs.remove(st.open_path.clone())?
+        act(mut w, mut st, mut sh, sessions.Msg.Reload)
+        assert sessions.at_home(st)
+        assert st.sessions.len() == 2u64
+    }
+}
+
+test "Escape cierra paneles, suelta el campo, vuelve al inicio y recién ahí sale" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_escape")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        act(mut w, mut st, mut sh, sessions.Msg.Start)
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: st.sessions[0].path.clone() })
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleModes)
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+        assert !st.modes_open
+        assert st.draft_focused
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+        assert !st.draft_focused
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+        assert sessions.at_home(st)
+        assert !w.quit
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+        assert w.quit
+    }
+}
+
+test "la barra lateral se pliega en una columna de iconos y vuelve" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_barra")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("brand").child("panel") })
+        assert !scene_has_text(sh, w, "Workspaces")
+        assert scene_has_text(sh, w, "¿Volvemos a codear?")
+        let bar = ui.key("root").child("body").child("barra")
+        assert height_of(w, bar) == 900.0
+        assert width_of(w, bar) == 56.0
+        // Los accesos siguen a mano: el + abre el buscador sin desplegar la barra.
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: bar.child("plegada").child("nuevo") })
+        assert st.picker_open
+        assert !st.sidebar_open
+        act(mut w, mut st, mut sh, sessions.Msg.ClosePanels)
+        assert !has(st.expanded, st.workspaces[1].key)
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: bar.child("plegada").child("workspaces").index(1) })
+        assert st.sidebar_open
+        assert has(st.expanded, st.workspaces[1].key)
+        assert width_of(w, bar) == 280.0
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("brand").child("panel") })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: bar.child("plegada").child("cabeza").child("panel") })
+        assert scene_has_text(sh, w, "Workspaces")
+    }
+}
+
+test "la primera vez la app arranca sin workspaces y lo informa" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_vacio")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        assert scene_has_text(sh, w, "Agregá una carpeta con el +")
+        assert scene_has_text(sh, w, "0 sesiones · 0 workspaces")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert sessions.at_home(st)
+    }
+}
+
+test "el hilo muestra los registros nuevos de Pi" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_registros")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let dir = sessions.model.join_path(home, ".pi/agent/sessions/--home-u-proj--")
+        std.sys.Fs.make_dir_all(dir)?
+        let file = sessions.model.join_path(dir, "2027-01-01T10-00-00-000Z_pi.jsonl")
+        let lines = Vec.new<str>()
+        lines.push("{\"type\":\"session\",\"version\":3,\"id\":\"pi\",\"cwd\":\"${home}\"}")
+        lines.push(r#"{"type":"model_change","id":"m1","provider":"p","modelId":"modelo-a"}"#)
+        lines.push(r#"{"type":"message","id":"u1","message":{"role":"user","content":"Pregunta original"}}"#)
+        lines.push(r#"{"type":"session_info","id":"i1","name":"Nombre puesto en Pi"}"#)
+        lines.push(r#"{"type":"compaction","id":"c1","summary":"Lo hablado hasta acá","firstKeptEntryId":"u1","tokensBefore":384218}"#)
+        lines.push(r#"{"type":"custom_message","id":"n1","customType":"gentle-jobs.notice","content":"Tarea terminada","display":true}"#)
+        lines.push(r#"{"type":"custom_message","id":"n2","customType":"oculto","content":"No se muestra","display":false}"#)
+        lines.push(r#"{"type":"model_change","id":"m2","provider":"p","modelId":"modelo-b"}"#)
+        lines.push(r#"{"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"text","text":"Listo"}],"usage":{"output":2397,"totalTokens":193041,"cost":{"total":0.42}},"stopReason":"stop"}}"#)
+        std.sys.write_text(file, std.text.join(lines, "\n"))?
+        act(mut w, mut st, mut sh, sessions.Msg.Reload)
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: file })
+        assert st.sessions[0].title == "Nombre puesto en Pi"
+        assert st.sessions[0].model == "modelo-b"
+        assert scene_has_text(sh, w, "COMPACTACIÓN · 384,2k tokens resumidos")
+        assert scene_has_text(sh, w, "Lo hablado hasta acá")
+        assert scene_has_text(sh, w, "NOTA · gentle-jobs.notice")
+        assert scene_has_text(sh, w, "Modelo · modelo-b")
+        assert scene_has_text(sh, w, "formato v3 · contexto 193,0k · salida 2,3k · USD 0,42 · 1 compactación")
+        assert !scene_has_text(sh, w, "No se muestra")
+    }
+}
+
+test "el modo por defecto sale de la configuración de Gentle" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_modo_base")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        assert sessions.state_for_home(home).mode == "normal"
+        let dir = sessions.model.join_path(home, ".pi/gentle-ai")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(sessions.model.join_path(dir, "permission-mode.json"), "{\"schema\":\"gentle-pi.permission-mode/v1\",\"mode\":\"auto\"}")?
+        assert sessions.state_for_home(home).mode == "auto"
+    }
+}
+
+test "la app empieza de cero y un workspace nuevo no trae charlas anteriores" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_cero")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        save_list(home, "2027-05-01T00-00-00-000Z", Vec.new<str>())?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        assert st.workspaces.len() == 0u64
+        assert scene_has_text(sh, w, "0 sesiones · 0 workspaces")
+        assert scene_has_text(sh, w, "Agregá una carpeta con el +")
+        assert !scene_has_text(sh, w, "Nuevo workspace")
+        assert !scene_has_text(sh, w, "Charla tres")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("ws_head").child("nuevo") })
+        assert st.find_ask
+        assert w.focused() == sessions.picker_field_id(st)
+        assert scene_has_text(sh, w, "Elegí la carpeta del workspace")
+        assert scene_has_text(sh, w, "Buscando carpetas")
+        assert !scene_has_text(sh, w, "PDF")
+        let lines = Vec.new<str>()
+        lines.push("10\t${home}/proj-uno")
+        lines.push("20\t${home}/proj-tres")
+        act(mut w, mut st, mut sh, sessions.Msg.FoldersFound { lines: move lines })
+        act(mut w, mut st, mut sh, sessions.Msg.FoldersEnded)
+        assert st.found[0].path == home
+        write(mut w, mut st, mut sh, "tres")
+        assert st.hits.len() == 1u64
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert !st.picker_open
+        assert st.workspaces.len() == 1u64
+        assert st.workspaces[0].rows.len() == 0u64
+        assert scene_has_text(sh, w, "Pi va a trabajar en ~/proj-tres")
+        assert scene_has_text(sh, w, "0 sesiones · 1 workspace")
+        assert scene_has_text(sh, w, "Empezar la primera sesión")
+        assert !scene_has_text(sh, w, "Charla tres")
+        let dir = sessions.model.join_path(home, ".pi/agent/sessions/--home-u-proj--")
+        std.sys.write_text(sessions.model.join_path(dir, "2027-06-02T10-00-00-000Z_n.jsonl"), "{\"type\":\"session\",\"id\":\"n\",\"cwd\":\"${home}/proj-tres\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"Charla nueva\"}}\n")?
+        act(mut w, mut st, mut sh, sessions.Msg.Reload)
+        assert scene_has_text(sh, w, "Charla nueva")
+        assert scene_has_text(sh, w, "1 sesión · 1 workspace")
+        let again = sessions.state_for_home(home)
+        assert again.folders.len() == 1u64
+        assert again.workspaces[0].rows.len() == 1u64
+        assert again.since == "2027-05-01T00-00-00-000Z"
+    }
+}
+
+test "la primera vez se guarda el comienzo y después no cambia" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_comienzo")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        assert st.since == "1970-01-01T00-00-00-000Z"
+        let raw = std.sys.Fs.read_text("${home}/.local/share/sesiones-pi/workspaces.jsonl")?
+        assert raw == "{\"since\":\"1970-01-01T00-00-00-000Z\"}\n"
+    }
+}
+
+test "quitar un workspace no borra sus sesiones y agregarlo de nuevo las trae" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_sacar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("workspaces").index(0).child("rows").child("quitar") })
+        assert st.workspaces.len() == 2u64
+        assert st.sessions.len() == 3u64
+        assert sessions.state_for_home(home).folders.len() == 2u64
+        assert !scene_has_text(sh, w, "Charla tres")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("ws_head").child("nuevo") })
+        write(mut w, mut st, mut sh, "${home}/proj-tres/")
+        assert st.hits.len() == 0u64
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert st.workspaces.len() == 3u64
+        assert st.workspaces[0].name == "proj-tres"
+        // Recién agregada va a recibir el próximo chat, pero sin el borde de elegida.
+        let added = st.workspaces[0].key.clone()
+        assert st.workspace == Option.Some(added.clone())
+        assert !sessions.highlighted(st, added)
+        act(mut w, mut st, mut sh, sessions.Msg.NewIn { key: added.clone() })
+        assert sessions.highlighted(st, added)
+        act(mut w, mut st, mut sh, sessions.Msg.Home)
+        assert !sessions.highlighted(st, added)
+        assert scene_has_text(sh, w, "Charla tres")
+        act(mut w, mut st, mut sh, sessions.Msg.NewIn { key: st.workspaces[1].key.clone() })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("ws_head").child("nuevo") })
+        write(mut w, mut st, mut sh, "${home}/proj-tres/")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert !sessions.highlighted(st, added)
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("ws_head").child("nuevo") })
+        write(mut w, mut st, mut sh, "/no/existe")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert st.picker_open
+        assert st.workspaces.len() == 3u64
+    }
+}
+
+test "empezar un chat desde el inicio suma esa carpeta a los workspaces" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_suma")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        write(mut w, mut st, mut sh, "a")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert st.workspaces.len() == 4u64
+        assert st.workspaces[0].key == home
+        assert sessions.state_for_home(home).folders[0] == home
+    }
+}
+
+test "el resumen de uso dice total, días activos y racha del período" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_resumen")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let today = std.time.days_from_civil(std.time.Date { year: 2027i32, month: 1u8, day: 2u8 })
+        let lines = Vec.new<str>()
+        lines.push("${today} 71000000")
+        lines.push("${today - 1i64} 20000000")
+        lines.push("${today - 3i64} 5000000")
+        lines.push("fin ${today}")
+        act(mut w, mut st, mut sh, sessions.Msg.UsageLines { lines: move lines })
+        assert scene_has_text(sh, w, "Total")
+        assert scene_has_text(sh, w, "96,0M")
+        assert scene_has_text(sh, w, "91,0M tokens en 2027 · 2 días activos · racha más larga: 2 días")
+        // Se actualiza solo: no hay botones para hacerlo a mano.
+        assert !scene_has_text(sh, w, "Actualizar")
+        assert !scene_has_text(sh, w, "Recargar")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("panel").child("resto").child("uso").child("cabeza").child("control").child("antes") })
+        assert scene_has_text(sh, w, "5,0M tokens en 2026 · 1 día activo · racha más larga: 1 día")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("panel").child("resto").child("uso").child("cabeza").child("control").child("antes") })
+        assert st.usage_back == 1i64
+        act(mut w, mut st, mut sh, sessions.Msg.UsageMonthly { on: true })
+        assert scene_has_text(sh, w, "91,0M tokens en enero de 2027 · 2 días activos · racha más larga: 2 días")
+    }
+}
+
+test "el pie dice harness y la carpeta y el conteo van debajo del uso" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_pie")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        assert scene_has_text(sh, w, "Harness")
+        assert !scene_has_text(sh, w, "Local")
+        // Sin foto cargada se ve la inicial.
+        assert scene_has_text(sh, w, "Y")
+        let .Some(card) = w.rect_of(screen("home").child("panel").child("resto").child("uso")) else { assert false; return }
+        let .Some(info) = w.rect_of(screen("home").child("panel").child("resto").child("info")) else { assert false; return }
+        assert info.y >= card.y + card.h
+    }
+}
+
+test "los saludos son preguntas" {
+    for i in 0..30u64 {
+        let g = sessions.greeting(i)
+        assert g.starts_with("¿")
+        assert g.ends_with("?")
+    }
+}
+
+test "la frase se mantiene al usar los botones de workspaces y cambia con un chat nuevo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_frase")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        for _ in 0..3u64 {
+            press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("ws_head").child("nuevo") })
+            assert scene_has_text(sh, w, "¿Volvemos a codear?")
+        }
+        act(mut w, mut st, mut sh, sessions.Msg.NewIn { key: st.workspaces[0].key.clone() })
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: st.sessions[0].path.clone() })
+        act(mut w, mut st, mut sh, sessions.Msg.Home)
+        assert scene_has_text(sh, w, "¿Volvemos a codear?")
+        write(mut w, mut st, mut sh, "a")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        act(mut w, mut st, mut sh, sessions.Msg.Home)
+        assert !scene_has_text(sh, w, "¿Volvemos a codear?")
+        assert scene_has_text(sh, w, "¿Qué construimos hoy?")
+    }
+}
+
+test "un clic afuera cierra el panel y conserva el workspace elegido" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_afuera")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let key = st.workspaces[0].key.clone()
+        act(mut w, mut st, mut sh, sessions.Msg.NewIn { key: key.clone() })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("ws_head").child("nuevo") })
+        act(mut w, mut st, mut sh, sessions.Msg.FoldersEnded)
+        let .Some(panel) = w.rect_of(screen("home").child("panel").child("centro").child("paneles").child("carpetas")) else { assert false; return }
+        let .Some(field_box) = w.rect_of(screen("home").child("composer")) else { assert false; return }
+        assert panel.x == field_box.x
+        assert panel.w == field_box.w
+        // El relleno del panel y el campo de búsqueda no lo cierran.
+        click(mut w, mut st, mut sh, panel.x + 3.0, panel.y + 40.0)
+        assert st.picker_open
+        click(mut w, mut st, mut sh, panel.x + 200.0, panel.y + 26.0)
+        assert st.picker_open
+        assert w.focused() == sessions.picker_field_id(st)
+        click(mut w, mut st, mut sh, panel.x - 30.0, panel.y + 40.0)
+        assert !st.picker_open
+        assert w.focused() == sessions.draft_field_id(st)
+        assert sessions.new_chat_cwd(st) == key
+        // También el menú de modos, desde la barra lateral o el campo de texto.
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleModes)
+        click(mut w, mut st, mut sh, 120.0, 700.0)
+        assert !st.modes_open
+        act(mut w, mut st, mut sh, sessions.Msg.Escape)
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleModes)
+        let .Some(field) = w.rect_of(sessions.draft_field_id(st)) else { assert false; return }
+        click(mut w, mut st, mut sh, field.x + 20.0, field.y + 10.0)
+        assert !st.modes_open
+        // Y dentro del panel se elige con el puntero.
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleModes)
+        let .Some(row) = w.rect_of(screen("home").child("panel").child("centro").child("paneles").child("modos").child("lista").child("yolo")) else { assert false; return }
+        click(mut w, mut st, mut sh, row.x + 30.0, row.y + 10.0)
+        assert st.mode == "yolo"
+    }
+}
+
+test "sin workspace elegido se trabaja en la carpeta personal, con el nombre del usuario" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_personal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let name = sessions.model.workspace_name(home)
+        assert scene_has_text(sh, w, "Pi va a trabajar en ${name}")
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        write(mut w, mut st, mut sh, "a")
+        act(mut w, mut st, mut sh, sessions.Msg.Submit)
+        assert st.live.cwd == home
+        assert st.workspaces[0].name == name
+    }
+}
+
+/// Posición de la perilla dentro de su interruptor.
+priv fn knob(w: ui.Scene<sessions.Msg>, track: ui.Id) -> f32 {
+    let .Some(a) = w.rect_of(track) else { return 0.0 }
+    let .Some(b) = w.rect_of(track.child("bola")) else { return 0.0 }
+    b.x - a.x
+}
+
+priv fn width_of(w: ui.Scene<sessions.Msg>, id: ui.Id) -> f32 {
+    let .Some(r) = w.rect_of(id) else { return 0.0 }
+    r.w
+}
+
+priv fn has(list: Vec<str>, key: str) -> bool {
+    for k in list {
+        if k == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn settings() -> ui.Id {
+    ui.key("root").child("ajustes")
+}
+
+priv fn height_of(w: ui.Scene<sessions.Msg>, id: ui.Id) -> f32 {
+    let .Some(r) = w.rect_of(id) else { return 0.0 }
+    r.h
+}
+
+test "el uso de tokens se pliega y los paneles se abren de a poco" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_animado")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Full)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let lines = Vec.new<str>()
+        lines.push("20820 71000000")
+        lines.push("fin 20820")
+        act(mut w, mut st, mut sh, sessions.Msg.UsageLines { lines: move lines })
+        settle(mut w, mut st, mut sh)
+        let rest = screen("home").child("panel").child("resto")
+        let tall = height_of(w, rest.child("uso"))
+        assert tall > 200.0
+        act(mut w, mut st, mut sh, sessions.Msg.UsageFold)
+        pass(mut w, mut st, mut sh, 100u64)
+        let half = height_of(w, rest.child("uso"))
+        assert half < tall && half > 54.0
+        assert scene_has_text(sh, w, "71,0M tokens en 2027 · 1 día activo · racha más larga: 1 día")
+        settle(mut w, mut st, mut sh)
+        assert height_of(w, rest.child("uso")) == 54.0
+        assert !scene_has_text(sh, w, "71,0M tokens en 2027 · 1 día activo · racha más larga: 1 día")
+        let panel = screen("home").child("panel")
+        let before = height_of(w, panel)
+        act(mut w, mut st, mut sh, sessions.Msg.NewWorkspace)
+        pass(mut w, mut st, mut sh, 60u64)
+        assert height_of(w, panel) != before
+        assert scene_has_text(sh, w, "Uso de tokens")
+        assert scene_has_text(sh, w, "Buscando carpetas")
+        settle(mut w, mut st, mut sh)
+        assert height_of(w, panel) == 118.0
+        assert !scene_has_text(sh, w, "Uso de tokens")
+        act(mut w, mut st, mut sh, sessions.Msg.ClosePanels)
+        settle(mut w, mut st, mut sh)
+        assert height_of(w, panel) == before
+        assert !scene_has_text(sh, w, "Elegí la carpeta del workspace")
+        assert !w.wants_frame()
+    }
+}
+
+/// Deja correr las animaciones `ms` milisegundos.
+priv fn pass(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Window, ms: u64) needs { std.sys.Fs } {
+    for _ in 0..ms / 10u64 {
+        press(mut w, mut st, mut sh, ui.Input.Tick { now_ns: w.now_ns + 10000000u64 })
+    }
+}
+
+priv fn settle(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Window) needs { std.sys.Fs } {
+    pass(mut w, mut st, mut sh, 1500u64)
+}
+
+test "la tuerca abre los ajustes, que se guardan y se cierran con un clic afuera" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_ajustes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("footer").child("tuerca") })
+        assert st.settings_open
+        assert scene_has_text(sh, w, "DeepSeek V4.1 Flash")
+        assert scene_has_text(sh, w, "La mejor calidad por lo que cuesta. Recomendado.")
+        let panel = settings().child("marco").child("panel")
+        let body = panel.child("cuerpo").child("contenido")
+        let menu = panel.child("cuerpo").child("menu")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: body.child("pi").child("razonamiento").child("opciones").child("low") })
+        assert scene_has_text(sh, w, "Más rápido y barato. Para tareas simples.")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: body.child("pi").child("ver").child("interruptor") })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: menu.child("apariencia") })
+        assert !scene_has_text(sh, w, "DeepSeek V4.1 Flash")
+        let look = body.child("apariencia")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: look.child("tema").child("opciones").child("claro") })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: look.child("acento").child("colores").child("azul") })
+        assert st.show_thinking
+        assert st.settings_open
+        let .Some(box) = w.rect_of(panel) else { assert false; return }
+        assert box.x >= 0.0 && box.y >= 0.0
+        // Centrado, y sin achicar lo que queda detrás.
+        assert (box.x + box.w * 0.5 - 590.0).abs() < 1.0
+        assert (box.y + box.h * 0.5 - 450.0).abs() < 1.0
+        assert height_of(w, ui.key("root").child("body")) == 900.0
+        click(mut w, mut st, mut sh, box.x + 20.0, box.y + 12.0)
+        assert st.settings_open
+        // El clic afuera solo cierra: no activa lo que está detrás.
+        let .Some(behind) = w.rect_of(sidebar().child("ws_head").child("nuevo")) else { assert false; return }
+        click(mut w, mut st, mut sh, behind.x + 10.0, behind.y + 10.0)
+        assert !st.settings_open
+        assert !st.picker_open
+        assert !scene_has_text(sh, w, "Tema")
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleSettings)
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: panel.child("cabeza").child("cerrar") })
+        assert !st.settings_open
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleSettings)
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+        assert !st.settings_open
+        assert !w.quit
+        let again = sessions.state_for_home(home)
+        assert again.prefs.effort == "low"
+        assert again.prefs.theme == "claro"
+        assert again.prefs.accent == "azul"
+        assert again.prefs.thoughts
+        assert again.show_thinking
+    }
+}
+
+test "cambiar el razonamiento con un chat abierto se lo pide a Pi" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_nivel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        act(mut w, mut st, mut sh, sessions.Msg.SetEffort { effort: "max" })
+        assert st.live.outbox.len() == 0u64
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        write(mut w, mut st, mut sh, "a")
+        act(mut w, mut st, mut sh, sessions.Msg.Submit)
+        engine(mut w, mut st, mut sh, READY)
+        act(mut w, mut st, mut sh, sessions.Msg.SetEffort { effort: "low" })
+        assert st.live.outbox[st.live.outbox.len() - 1u64] == "{\"type\":\"set_thinking_level\",\"level\":\"low\"}"
+    }
+}
+
+test "la tuerca gira con el puntero encima y la barra se pliega de a poco" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_giro")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Full)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let .Some(gear) = w.rect_of(sidebar().child("footer").child("tuerca")) else { assert false; return }
+        press(mut w, mut st, mut sh, ui.Input.Move { x: gear.x + 10.0, y: gear.y + 10.0 })
+        assert st.gear_hover
+        assert w.wants_frame()
+        settle(mut w, mut st, mut sh)
+        press(mut w, mut st, mut sh, ui.Input.Move { x: 600.0, y: 300.0 })
+        assert !st.gear_hover
+        settle(mut w, mut st, mut sh)
+        let bar = ui.key("root").child("body").child("barra")
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleSidebar)
+        pass(mut w, mut st, mut sh, 100u64)
+        assert width_of(w, bar) > 56.0 && width_of(w, bar) < 280.0
+        settle(mut w, mut st, mut sh)
+        assert width_of(w, bar) == 56.0
+        assert !w.wants_frame()
+    }
+}
+
+test "el buscador de ajustes junta lo que coincide de todas las secciones" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_buscar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleSettings)
+        assert w.focused() == sessions.settings_search_id()
+        // Las letras con atajo también se escriben, y nada cae en el campo de atrás.
+        write(mut w, mut st, mut sh, "tokens")
+        assert st.settings_query.value == "tokens"
+        assert st.draft.value == ""
+        assert !st.show_thinking
+        assert scene_has_text(sh, w, "Tokens de hoy")
+        assert !scene_has_text(sh, w, "Modelo")
+        act(mut w, mut st, mut sh, sessions.Msg.ClosePanels)
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleSettings)
+        assert st.settings_query.value == ""
+        write(mut w, mut st, mut sh, "zzz")
+        assert scene_has_text(sh, w, "Ningún ajuste coincide con la búsqueda.")
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: settings().child("marco").child("panel").child("cuerpo").child("menu").child("uso") })
+        assert st.settings_query.value == ""
+        assert scene_has_text(sh, w, "Automática")
+    }
+}
+
+test "el modo de permisos también se elige desde los ajustes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_permisos")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleSettings)
+        act(mut w, mut st, mut sh, sessions.Msg.SettingsTab { tab: "permisos" })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: settings().child("marco").child("panel").child("cuerpo").child("contenido").child("permisos").child("yolo").child("elegir") })
+        assert st.mode == "yolo"
+        assert st.settings_open
+    }
+}
+
+test "en una ventana angosta los ajustes entran y no se escribe en el campo de atrás" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_angosto")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 560.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleSettings)
+        let .Some(box) = w.rect_of(settings().child("marco").child("panel")) else { assert false; return }
+        assert box.x >= 0.0 && box.x + box.w <= 560.0
+        write(mut w, mut st, mut sh, "hola")
+        assert st.draft.value == ""
+        assert st.settings_open
+    }
+}
+
+test "al terminar la respuesta se actualiza sin esperar la próxima vuelta" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_fin")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        write(mut w, mut st, mut sh, "a")
+        act(mut w, mut st, mut sh, sessions.Msg.Submit)
+        engine(mut w, mut st, mut sh, READY)
+        engine(mut w, mut st, mut sh, "{\"type\":\"agent_start\"}")
+        assert sessions.chat.is_busy(st.live)
+        st.usage_ask = false
+        engine(mut w, mut st, mut sh, "{\"type\":\"agent_settled\"}")
+        assert !sessions.chat.is_busy(st.live)
+        assert st.usage_ask
+    }
+}
+
+test "el interruptor se apaga al mismo ritmo que se prende" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_perilla")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Full)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleSettings)
+        settle(mut w, mut st, mut sh)
+        let track = settings().child("marco").child("panel").child("cuerpo").child("contenido").child("pi").child("ver").child("interruptor")
+        let off = knob(w, track)
+        act(mut w, mut st, mut sh, sessions.Msg.SetThoughts { on: true })
+        pass(mut w, mut st, mut sh, 80u64)
+        let going = knob(w, track) - off
+        settle(mut w, mut st, mut sh)
+        let on = knob(w, track)
+        act(mut w, mut st, mut sh, sessions.Msg.SetThoughts { on: false })
+        pass(mut w, mut st, mut sh, 80u64)
+        let back = on - knob(w, track)
+        assert going > 1.0 && going < on - off
+        assert (going - back).abs() < 0.2
+    }
+}
+
+test "la barra superior no tiene botones y el modo elegido se indica con texto" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_modos")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        assert w.rect_of(screen("topbar").child("panel")) is .None
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleModes)
+        assert scene_has_text(sh, w, "Activo")
+        act(mut w, mut st, mut sh, sessions.Msg.PickMode { mode: "yolo" })
+        assert !scene_has_text(sh, w, "Activo")
+    }
+}

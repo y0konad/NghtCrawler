@@ -1,0 +1,1247 @@
+/// Aplicación de escritorio para Pi: estado, mensajes y ciclo de la ventana.
+/// Las pantallas están en `home`, `thread`, `composer` y `sidebar`.
+namespace sessions
+
+const REFRESH_MS: i64 = 5000
+/// Lado de `recursos/perfil.rgba`, en píxeles.
+const AVATAR_PX: u64 = 64u64
+const THREAD_CACHE_MAX: u64 = 8u64
+
+pub enum Msg {
+    Start
+    /// Vuelve al inicio sin workspace elegido.
+    Home
+    /// Chat nuevo en la carpeta `key`.
+    NewIn { key: str }
+    ToggleWorkspace { key: str }
+    /// Abre el buscador de carpetas para agregar un workspace.
+    NewWorkspace
+    /// Lo saca de la lista; no toca la carpeta ni sus sesiones.
+    DropWorkspace { key: str }
+    ShowAll { key: str }
+    OpenSession { path: str }
+    Back
+    ToggleThinking
+    ToggleThought { at: u64 }
+    ToggleSidebar
+    Refresh
+    Reload
+    DraftChanged { change: ui.FieldChange }
+    DraftFocus
+    DraftBlur
+    Submit
+    AbortRun
+    ShowLive
+    Escape
+    ToggleModes
+    PickMode { mode: str }
+    /// Como `PickMode`, sin cerrar los ajustes.
+    SetMode { mode: str }
+    SettingsTab { tab: str }
+    SettingsQuery { change: ui.FieldChange }
+    /// Abre el selector de archivos del sistema.
+    Browse
+    /// Rutas elegidas; `ended` avisa que el selector se cerró.
+    Chosen { lines: Vec<str>, ended: bool }
+    /// Cierra el panel abierto, por un clic afuera.
+    ClosePanels
+    ToggleSettings
+    /// El puntero está sobre la tuerca.
+    GearHover { on: bool }
+    SetEffort { effort: str }
+    SetThoughts { on: bool }
+    SetTheme { theme: str }
+    SetAccent { accent: str }
+    /// Abre la barra lateral con ese workspace desplegado.
+    Reveal { key: str }
+    PickerChanged { change: ui.FieldChange }
+    PickerFocus
+    PickerBlur
+    /// `at` es la posición en la lista filtrada.
+    PickFolder { at: u64 }
+    /// La ruta completa si se escribió una, o el primer resultado.
+    PickTyped
+    Detach { at: u64 }
+    FoldersFound { lines: Vec<str> }
+    FoldersEnded
+    UsageLines { lines: Vec<str> }
+    UsageFailed
+    UsageMonthly { on: bool }
+    UsageMove { by: i64 }
+    UsageFold
+    /// Día bajo el puntero; 0 si no hay ninguno.
+    UsageHover { day: i64 }
+    AnswerValue { id: str, value: str }
+    AnswerConfirm { id: str, yes: bool }
+    AnswerCancel { id: str }
+    AnswerChanged { change: ui.FieldChange }
+    AnswerSubmit { id: str }
+    EngineLines { lines: Vec<str> }
+    EngineEnded { detail: str }
+}
+
+pub struct CachedThread {
+    at: u64
+    entries: Vec<sessions.model.Entry>
+    meta: sessions.model.ThreadMeta
+    err: str
+    len: u64
+    mtime_ns: i64
+}
+
+pub struct State {
+    pub home: str = ""
+    pub sessions: Vec<sessions.model.SessionInfo> = Vec.new<sessions.model.SessionInfo>()
+    /// Carpetas agregadas por el usuario, de la más nueva a la más vieja.
+    pub folders: Vec<str> = Vec.new<str>()
+    /// Las sesiones anteriores a esta marca no se listan: la app empieza de cero.
+    pub since: str = ""
+    pub workspaces: Vec<sessions.model.Workspace> = Vec.new<sessions.model.Workspace>()
+    pub head_cache: Map<str, sessions.model.SessionInfo> = Map.new<str, sessions.model.SessionInfo>()
+    pub refresh_armed: bool = false
+    pub sidebar_open: bool = true
+    pub prefs: sessions.prefs.Prefs = sessions.prefs.Prefs {}
+    pub settings_open: bool = false
+    /// Sección a la vista y texto buscado dentro de los ajustes.
+    pub settings_tab: str = "pi"
+    pub settings_query: ui.TextField = ui.TextField {}
+    pub gear_hover: bool = false
+    /// Foto del usuario ya cargada en la ventana.
+    pub avatar: ui.ImageId = ui.ImageId.none()
+    // Captura difuminada que va detrás de los ajustes; sin ella solo se oscurece.
+    pub backdrop: ui.ImageId = ui.ImageId.none()
+    /// Ancho de la ventana en puntos.
+    pub width: f32 = 1180.0
+    /// Workspaces desplegados, y los que además muestran todas sus charlas.
+    pub expanded: Vec<str> = Vec.new<str>()
+    pub unfolded_all: Vec<str> = Vec.new<str>()
+    /// Carpeta elegida para el próximo chat; sin elegir se usa la personal.
+    pub workspace: Option<str> = Option.None
+    /// El usuario lo eligió con su `+`. Agregar una carpeta la deja lista para el próximo chat, pero
+    /// sin resaltarla.
+    pub workspace_marked: bool = false
+    /// Frase del inicio; cambia recién al empezar un chat nuevo.
+    pub greeting: u64 = 0u64
+
+    /// Conversación guardada a la vista; vacío si no hay ninguna.
+    pub open_path: str = ""
+    pub entries: Vec<sessions.model.Entry> = Vec.new<sessions.model.Entry>()
+    pub meta: sessions.model.ThreadMeta = sessions.model.ThreadMeta {}
+    pub loaded_path: str = ""
+    pub loaded_len: u64 = 0u64
+    pub loaded_mtime: i64 = 0i64
+    /// Hasta dónde se leyó el archivo; 0 si no se puede continuar.
+    pub loaded_at: u64 = 0u64
+    pub thread_error: str = ""
+    pub thread_cache: Map<str, CachedThread> = Map.new<str, CachedThread>()
+    pub show_thinking: bool = false
+    /// Bloques de razonamiento que el usuario dejó al revés que `show_thinking`.
+    pub flipped: Vec<u64> = Vec.new<u64>()
+
+    /// Mensaje que se está escribiendo para Pi.
+    pub draft: ui.TextField = ui.TextField {}
+    pub draft_focused: bool = false
+    /// Motivo por el que no se pudo enviar.
+    pub draft_error: str = ""
+    /// Respuesta libre a un diálogo de Pi.
+    pub reply: ui.TextField = ui.TextField {}
+    pub live: sessions.chat.Live = sessions.chat.Live {}
+    /// Tokens de contexto con los que la app compacta; 0 si no se conoce.
+    pub context_limit: u64 = 0u64
+    /// Muestra el chat en vivo en lugar del inicio o de una conversación guardada.
+    pub live_open: bool = false
+
+    /// Modo de permisos elegido, y el que Pi usa si no se le pide otro.
+    pub mode: str = "normal"
+    pub default_mode: str = "normal"
+    pub modes_open: bool = false
+
+    /// Buscador de carpetas para un workspace nuevo.
+    pub picker_open: bool = false
+    pub picker_query: ui.TextField = ui.TextField {}
+    pub picker_focused: bool = false
+    pub attached: Vec<sessions.files.Hit> = Vec.new<sessions.files.Hit>()
+    /// Pedido para abrir el selector de archivos, y si ya hay uno abierto.
+    pub browse_ask: bool = false
+    pub browsing: bool = false
+    pub found: Vec<sessions.files.Hit> = Vec.new<sessions.files.Hit>()
+    /// Resultados que siguen llegando; reemplazan a `found` al terminar la búsqueda.
+    pub finding_into: Vec<sessions.files.Hit> = Vec.new<sessions.files.Hit>()
+    pub hits: Vec<u64> = Vec.new<u64>()
+    pub finding: bool = false
+    /// Pedido para que el ciclo principal arranque la búsqueda.
+    pub find_ask: bool = false
+
+    pub usage: sessions.usage.Summary = sessions.usage.Summary {}
+    pub usage_partial: Map<i64, u64> = Map.new<i64, u64>()
+    pub usage_open: bool = true
+    pub usage_monthly: bool = false
+    /// Años o meses hacia atrás desde el actual.
+    pub usage_back: i64 = 0i64
+    pub usage_hover: i64 = 0i64
+    pub usage_failed: bool = false
+    /// Pedido de un conteo nuevo, y si todavía falta la respuesta del anterior.
+    pub usage_ask: bool = false
+    pub usage_busy: bool = false
+}
+
+priv fn screen_id(s: State) -> ui.Id {
+    let screen = if s.live_open { "live_view" } else if at_home(s) { "home" } else { "thread_view" }
+    ui.key("root").child("body").child("main").child(screen)
+}
+
+/// Campo para escribirle a Pi en la pantalla actual.
+pub fn draft_field_id(s: State) -> ui.Id {
+    screen_id(s).child("composer").child("q")
+}
+
+pub fn picker_field_id(s: State) -> ui.Id {
+    screen_id(s).child("panel").child("centro").child("paneles").child("carpetas").child("buscar").child("q")
+}
+
+pub fn live_scroll_id() -> ui.Id {
+    ui.key("root").child("body").child("main").child("live_view").child("hilo")
+}
+
+priv fn draft_changed(move change: ui.FieldChange) -> Msg {
+    Msg.DraftChanged { change: move change }
+}
+
+priv fn reply_changed(move change: ui.FieldChange) -> Msg {
+    Msg.AnswerChanged { change: move change }
+}
+
+priv fn picker_changed(move change: ui.FieldChange) -> Msg {
+    Msg.PickerChanged { change: move change }
+}
+
+pub fn at_home(s: State) -> bool {
+    !s.live_open && s.open_path.len == 0u64
+}
+
+/// Posición de la conversación abierta; `sessions.len()` si no está.
+priv fn opened_index(s: State) -> u64 {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].path == s.open_path {
+            return i
+        }
+    }
+    s.sessions.len()
+}
+
+priv fn contains(list: Vec<str>, key: str) -> bool {
+    for k in list {
+        if k == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Agrega la clave si falta; si ya está, la saca.
+priv fn toggle(mut list: Vec<str>, key: str) {
+    let kept = Vec.new<str>()
+    let found = false
+    for k in list {
+        if k == key {
+            found = true
+        } else {
+            kept.push(k.clone())
+        }
+    }
+    if !found {
+        kept.push(key.clone())
+    }
+    list = move kept
+}
+
+/// Carpeta donde va a trabajar Pi si se empieza un chat desde el inicio.
+pub fn new_chat_cwd(s: State) -> str {
+    match s.workspace {
+        .Some(key) => key.clone()
+        .None => s.home.clone()
+    }
+}
+
+priv fn close_panels(mut s: State) {
+    s.modes_open = false
+    s.picker_open = false
+    s.picker_focused = false
+    s.settings_open = false
+}
+
+priv fn focus_draft(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.draft_focused = true
+    cmds.focus(draft_field_id(s))
+}
+
+priv fn set_mode(mut s: State, mode: str) {
+    s.mode = mode.clone()
+    if s.live_open && s.live.phase != sessions.chat.Phase.Failed {
+        sessions.chat.set_mode(mut s.live, mode)
+    }
+}
+
+priv fn show_home(mut s: State) {
+    close_panels(mut s)
+    s.open_path = ""
+    s.live_open = false
+    s.draft_error = ""
+}
+
+priv fn go_home(mut s: State, move workspace: Option<str>, mut cmds: ui.Cmds<Msg>) {
+    show_home(mut s)
+    s.workspace = move workspace
+    focus_draft(mut s, mut cmds)
+}
+
+priv fn show_live(mut s: State) {
+    close_panels(mut s)
+    s.live_open = true
+    s.open_path = ""
+    s.flipped = Vec.new<u64>()
+    show_live_mode(mut s)
+}
+
+priv fn show_live_mode(mut s: State) {
+    if s.live.want_mode.len == 0u64 && s.live.mode.len > 0u64 {
+        s.mode = s.live.mode.clone()
+    }
+}
+
+priv fn open_session(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    s.draft_focused = false
+    s.draft_error = ""
+    cmds.focus(ui.Id.none())
+    // La conversación que Pi tiene abierta se sigue en vivo, no desde el archivo.
+    if s.live.phase != sessions.chat.Phase.Off && s.live.session == path {
+        show_live(mut s)
+        return
+    }
+    close_panels(mut s)
+    s.live_open = false
+    s.open_path = path.clone()
+    s.flipped = Vec.new<u64>()
+    load_opened(mut s, false)
+}
+
+priv fn folders_file(home: str) -> str {
+    sessions.model.join_path(home, ".local/share/sesiones-pi/workspaces.jsonl")
+}
+
+/// Lee la lista de workspaces. La primera vez la crea vacía, con la hora actual como comienzo.
+priv fn load_folders(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let raw: str = std.sys.Fs.read_text(folders_file(s.home)) ?? ""
+    for line in raw.split("\n") {
+        if line.trim().len > 0u64 {
+            let _ = try {
+                let since = std.json.Cursor.new(std.bytes.of_str(line)).str_or("since", "")?
+                let path = std.json.Cursor.new(std.bytes.of_str(line)).str_or("path", "")?
+                if since.len > 0u64 {
+                    s.since = since
+                }
+                if path.len > 0u64 && !contains(s.folders, path) {
+                    s.folders.push(path)
+                }
+                true
+            } catch { std.json.Bad { .. } => false }
+        }
+    }
+    if s.since.len == 0u64 {
+        s.since = sessions.model.file_stamp(std.time.wall_ns())
+        save_folders(mut s)
+    }
+}
+
+priv fn save_folders(mut s: State) needs { std.sys.Fs } {
+    let since = std.json.encode<str>(s.since)
+    let text = "{\"since\":${since}}\n"
+    for folder in s.folders {
+        let path = std.json.encode<str>(folder)
+        text.push("{\"path\":${path}}\n")
+    }
+    let ok: bool = try {
+        std.sys.Fs.make_dir_all(sessions.model.join_path(s.home, ".local/share/sesiones-pi"))?
+        std.sys.write_text(folders_file(s.home), text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        s.draft_error = "No se pudo guardar la lista de workspaces."
+    }
+}
+
+/// Suma la carpeta a los workspaces, desplegada y primera. Si ya estaba, no la mueve.
+priv fn add_folder(mut s: State, folder: str) needs { std.sys.Fs } {
+    if !contains(s.expanded, folder) {
+        s.expanded.push(folder.clone())
+    }
+    if !contains(s.folders, folder) {
+        let list = Vec.new<str>()
+        list.push(folder.clone())
+        for f in s.folders {
+            list.push(f.clone())
+        }
+        s.folders = move list
+        save_folders(mut s)
+    }
+    list_workspaces(mut s)
+}
+
+priv fn prefs_file(home: str) -> str {
+    sessions.model.join_path(home, ".local/share/sesiones-pi/ajustes.json")
+}
+
+priv fn save_prefs(mut s: State) needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.Fs.make_dir_all(sessions.model.join_path(s.home, ".local/share/sesiones-pi"))?
+        std.sys.write_text(prefs_file(s.home), sessions.prefs.to_json(s.prefs))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        s.draft_error = "No se pudieron guardar los ajustes."
+    }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let there: bool = try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    there
+}
+
+priv fn open_picker(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    close_panels(mut s)
+    s.picker_open = true
+    s.picker_query.set("")
+    s.draft_focused = false
+    s.picker_focused = true
+    s.find_ask = true
+    s.finding = true
+    refilter(mut s)
+    cmds.focus(picker_field_id(s))
+}
+
+/// Carpeta elegida en el buscador: la ruta completa si se escribió una, o el resultado `at`.
+priv fn pick_folder(mut s: State, at: u64, typed: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let path = s.picker_query.value.trim()
+    if typed && path.starts_with("/") {
+        while path.len > 1u64 && path.ends_with("/") {
+            path = path[0u64..path.len - 1u64].clone()
+        }
+    } else if at < s.hits.len() {
+        path = s.found[s.hits[at]].path.clone()
+    } else {
+        return
+    }
+    if !is_folder(path) {
+        return
+    }
+    add_folder(mut s, path)
+    s.workspace_marked = false
+    go_home(mut s, Option.Some(path), mut cmds)
+}
+
+priv fn submit(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let typed = s.draft.value.trim()
+    if typed.len == 0u64 && s.attached.len() == 0u64 {
+        return
+    }
+    let alive = s.live.phase == sessions.chat.Phase.Ready || sessions.chat.is_busy(s.live)
+    if sessions.chat.is_busy(s.live) && !s.live_open {
+        s.draft_error = "Pi está respondiendo en otro chat. Esperá a que termine o detenelo."
+        return
+    }
+    let text = sessions.files.with_paths(typed, s.attached)
+    let images = sessions.files.images_json(s.attached)
+    // Solo se pide un modo si difiere del que Pi trae por defecto.
+    let mode = if s.mode == s.default_mode { "" } else { s.mode.clone() }
+    if s.live_open && alive {
+        sessions.chat.send(mut s.live, text, images)
+    } else if s.live_open {
+        // Pi se cerró: se reabre la misma sesión con lo que ya estaba en pantalla.
+        let (cwd, path, title) = (s.live.cwd.clone(), s.live.session.clone(), s.live.title.clone())
+        let (entries, meta) = (s.live.entries.clone(), s.live.meta.clone())
+        sessions.chat.begin(mut s.live, cwd, path, title, move entries, move meta, text, images, mode)
+    } else if s.open_path.len > 0u64 && opened_index(s) < s.sessions.len() {
+        let info = s.sessions[opened_index(s)].clone()
+        let (entries, meta) = (s.entries.clone(), s.meta.clone())
+        sessions.chat.begin(mut s.live, info.cwd, info.path, info.title, move entries, move meta, text, images, mode)
+    } else {
+        let cwd = new_chat_cwd(s)
+        let title = if typed.len > 0u64 { typed.clone() } else { s.attached[0u64].name.clone() }
+        sessions.chat.begin(mut s.live, cwd, "", sessions.model.short_title(title), Vec.new<sessions.model.Entry>(), sessions.model.ThreadMeta {}, text, images, mode)
+        s.greeting += 1u64
+    }
+    if !s.live_open {
+        show_live(mut s)
+    }
+    close_panels(mut s)
+    s.attached = Vec.new<sessions.files.Hit>()
+    s.draft_error = ""
+    s.draft.set("")
+    add_folder(mut s, s.live.cwd.clone())
+    focus_draft(mut s, mut cmds)
+}
+
+priv fn refilter(mut s: State) {
+    s.hits = sessions.files.matching(s.found, s.picker_query.value, HITS_MAX)
+}
+
+/// Suma los archivos elegidos en el selector del sistema, sin repetir.
+priv fn attach_all(mut s: State, lines: Vec<str>) needs { std.sys.Fs } {
+    for path in lines {
+        if path == sessions.files.NO_CHOOSER {
+            s.draft_error = "No se pudo abrir el selector de archivos: falta instalar zenity."
+            continue
+        }
+        let known = false
+        for f in s.attached {
+            if f.path == path {
+                known = true
+            }
+        }
+        let there: bool = try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+        if there && !known {
+            s.attached.push(sessions.files.file_hit(path, s.home))
+        }
+    }
+}
+
+priv fn detach(mut s: State, at: u64) {
+    let kept = Vec.new<sessions.files.Hit>()
+    for i in 0..s.attached.len() {
+        if i != at {
+            kept.push(s.attached[i].clone())
+        }
+    }
+    s.attached = move kept
+}
+
+priv fn file_stat(path: str) -> (u64, i64) needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return (0u64, 0i64) }
+    (st.len, st.modified.ns)
+}
+
+priv fn load_opened(mut s: State, force: bool) needs { std.sys.Fs } {
+    // Con el chat en vivo a la vista el archivo abierto no se muestra: releerlo sería trabajo perdido.
+    if s.live_open {
+        return
+    }
+    if s.open_path.len == 0u64 {
+        return
+    }
+    let path = s.open_path.clone()
+    let s_idx = opened_index(s)
+    if s_idx >= s.sessions.len() {
+        return
+    }
+    let (len, mtime_ns) = file_stat(path)
+    if !force {
+        if s.loaded_path == path && s.loaded_len == len && s.loaded_mtime == mtime_ns {
+            return
+        }
+        if s.loaded_path != path {
+            match s.thread_cache.lookup(path) {
+                .Some(cached) => {
+                    s.entries = cached.entries.clone()
+                    s.meta = cached.meta.clone()
+                    s.thread_error = cached.err.clone()
+                    s.loaded_path = path.clone()
+                    s.loaded_len = cached.len
+                    s.loaded_mtime = cached.mtime_ns
+                    s.loaded_at = cached.at
+                    if cached.len == len && cached.mtime_ns == mtime_ns {
+                        return
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    // Un archivo que creció se sigue leyendo desde donde quedó: releer uno de varios MB traba la ventana.
+    let more = if !force && s.loaded_path == path && len > s.loaded_len && len >= s.loaded_at {
+        sessions.parse.load_more(path, s.loaded_at, mut s.entries, mut s.meta)
+    } else {
+        Option<u64>.None
+    }
+    match more {
+        .Some(at) => { s.loaded_at = at }
+        .None => {
+            let (entries, meta, err, at) = sessions.parse.load_thread(path)
+            s.entries = move entries
+            s.meta = move meta
+            s.thread_error = move err
+            s.loaded_at = at
+        }
+    }
+    s.loaded_path = path.clone()
+    s.loaded_len = len
+    s.loaded_mtime = mtime_ns
+    // El nombre y el modelo vigente pueden estar lejos de la cabecera: se completan recién acá.
+    let known = s.sessions[s_idx].clone()
+    let updated = sessions.model.with_meta(move known, s.meta)
+    s.head_cache.insert(path.clone(), updated.clone())
+    s.sessions[s_idx] = move updated
+    if !s.thread_cache.contains(path) && s.thread_cache.len() >= THREAD_CACHE_MAX {
+        let keys = s.thread_cache.keys_view()
+        if keys.len() > 0u64 {
+            let oldest = keys[0u64].clone()
+            let _ = s.thread_cache.shift_remove(oldest)
+        }
+    }
+    s.thread_cache.insert(path, CachedThread {
+        at: s.loaded_at
+        entries: s.entries.clone()
+        meta: s.meta.clone()
+        err: s.thread_error.clone()
+        len
+        mtime_ns
+    })
+}
+
+/// Arma los workspaces con sus charlas. Las carpetas que ya no existen no se listan: Pi no
+/// puede trabajar en ellas.
+priv fn list_workspaces(mut s: State) needs { std.sys.Fs } {
+    let gone = Vec.new<str>()
+    for folder in s.folders {
+        if !is_folder(folder) {
+            gone.push(folder.clone())
+        }
+    }
+    let list = sessions.model.list_workspaces(s.sessions, s.folders, s.since, gone)
+    s.workspaces = move list
+}
+
+priv fn rescan(mut s: State, force_thread: bool) needs { std.sys.Fs } {
+    let all = sessions.parse.scan_sessions(s.home, mut s.head_cache)
+    s.sessions = move all
+    list_workspaces(mut s)
+    if s.open_path.len > 0u64 && opened_index(s) >= s.sessions.len() {
+        s.open_path = ""
+    }
+    load_opened(mut s, force_thread)
+}
+
+/// Modo de permisos que Gentle aplica a las sesiones nuevas.
+priv fn read_default_mode(home: str) -> str needs { std.sys.Fs } {
+    let path = sessions.model.join_path(home, ".pi/gentle-ai/permission-mode.json")
+    let raw: str = std.sys.Fs.read_text(path) ?? ""
+    if raw.len == 0u64 {
+        return "normal"
+    }
+    let mode: str = try { std.json.Cursor.new(std.bytes.of_str(raw)).str_or("mode", "normal")? } catch { std.json.Bad { .. } => "normal" }
+    mode
+}
+
+/// Arma el estado inicial para un HOME dado y despliega el workspace más reciente.
+pub fn state_for_home(home: str) -> State needs { std.sys.Fs, std.sys.Clock } {
+    let state = State { home: home.clone() }
+    load_folders(mut state)
+    rescan(mut state, false)
+    state.default_mode = read_default_mode(home)
+    state.mode = state.default_mode.clone()
+    state.prefs = sessions.prefs.parse(std.sys.Fs.read_text(prefs_file(home)) ?? "")
+    state.show_thinking = state.prefs.thoughts
+    if state.workspaces.len() > 0u64 {
+        state.expanded.push(state.workspaces[0u64].key.clone())
+    }
+    state
+}
+
+/// Estado inicial usando el HOME del proceso.
+pub fn initial_state() -> State needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    state_for_home(home)
+}
+
+pub fn handle(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
+    match move msg {
+        .Start => {
+            if !s.refresh_armed {
+                cmds.after(std.time.millis(REFRESH_MS), .Refresh)
+                s.refresh_armed = true
+            }
+            s.usage_ask = true
+            focus_draft(mut s, mut cmds)
+        }
+        .Home => {
+            s.workspace_marked = false
+            go_home(mut s, Option.None, mut cmds)
+        }
+        .NewIn { key } => {
+            s.workspace_marked = true
+            go_home(mut s, Option.Some(key), mut cmds)
+        }
+        .ToggleWorkspace { key } => {
+            close_panels(mut s)
+            toggle(mut s.expanded, key)
+        }
+        .NewWorkspace => {
+            let opening = !s.picker_open
+            show_home(mut s)
+            if opening {
+                open_picker(mut s, mut cmds)
+            } else {
+                focus_draft(mut s, mut cmds)
+            }
+        }
+        .DropWorkspace { key } => {
+            if contains(s.folders, key) {
+                toggle(mut s.folders, key)
+                save_folders(mut s)
+                list_workspaces(mut s)
+            }
+            if s.workspace == Option.Some(key) {
+                s.workspace = Option.None
+            }
+        }
+        .ShowAll { key } => { toggle(mut s.unfolded_all, key) }
+        .OpenSession { path } => { open_session(mut s, path, mut cmds) }
+        .Back => { go_home(mut s, s.workspace.clone(), mut cmds) }
+        .ToggleThinking => {
+            s.show_thinking = !s.show_thinking
+            s.flipped = Vec.new<u64>()
+        }
+        .ToggleThought { at } => {
+            let kept = Vec.new<u64>()
+            let found = false
+            for i in s.flipped {
+                if i == at {
+                    found = true
+                } else {
+                    kept.push(i)
+                }
+            }
+            if !found {
+                kept.push(at)
+            }
+            s.flipped = move kept
+        }
+        .ToggleSidebar => {
+            close_panels(mut s)
+            s.sidebar_open = !s.sidebar_open
+        }
+        .DraftChanged { change } => {
+            let _ = s.draft.apply_change(change)
+            s.draft_error = ""
+        }
+        .DraftFocus => {
+            close_panels(mut s)
+            s.draft_focused = true
+        }
+        .DraftBlur => { s.draft_focused = false }
+        .Submit => { submit(mut s, mut cmds) }
+        .AbortRun => {
+            if sessions.chat.is_busy(s.live) {
+                sessions.chat.abort(mut s.live)
+                take_returned(mut s)
+            }
+        }
+        .ShowLive => { show_live(mut s) }
+        .Escape => {
+            if s.modes_open || s.picker_open || s.settings_open {
+                close_panels(mut s)
+                focus_draft(mut s, mut cmds)
+            } else if s.draft_focused {
+                s.draft_focused = false
+                cmds.focus(ui.Id.none())
+            } else if s.live_open && sessions.chat.is_busy(s.live) {
+                sessions.chat.abort(mut s.live)
+                take_returned(mut s)
+            } else if at_home(s) {
+                cmds.quit()
+            } else {
+                go_home(mut s, s.workspace.clone(), mut cmds)
+            }
+        }
+        .ToggleModes => {
+            let opening = !s.modes_open
+            close_panels(mut s)
+            s.modes_open = opening
+        }
+        .PickMode { mode } => {
+            close_panels(mut s)
+            set_mode(mut s, mode)
+            focus_draft(mut s, mut cmds)
+        }
+        .SetMode { mode } => { set_mode(mut s, mode) }
+        .SettingsTab { tab } => {
+            s.settings_tab = move tab
+            s.settings_query.set("")
+        }
+        .SettingsQuery { change } => { let _ = s.settings_query.apply_change(change) }
+        .Browse => {
+            close_panels(mut s)
+            if !s.browsing {
+                s.browsing = true
+                s.browse_ask = true
+            }
+        }
+        .Chosen { lines, ended } => {
+            attach_all(mut s, lines)
+            if ended {
+                s.browsing = false
+                focus_draft(mut s, mut cmds)
+            }
+        }
+        .ClosePanels => {
+            close_panels(mut s)
+            focus_draft(mut s, mut cmds)
+        }
+        .PickerChanged { change } => {
+            let _ = s.picker_query.apply_change(change)
+            refilter(mut s)
+        }
+        .PickerFocus => { s.picker_focused = true }
+        .PickerBlur => { s.picker_focused = false }
+        .PickFolder { at } => { pick_folder(mut s, at, false, mut cmds) }
+        .PickTyped => { pick_folder(mut s, 0u64, true, mut cmds) }
+        .ToggleSettings => {
+            let opening = !s.settings_open
+            close_panels(mut s)
+            s.settings_open = opening
+            if opening {
+                // Así lo que se escribe no cae en el campo de atrás.
+                s.settings_query.set("")
+                s.draft_focused = false
+                cmds.focus(settings_search_id())
+            } else {
+                focus_draft(mut s, mut cmds)
+            }
+        }
+        .GearHover { on } => { s.gear_hover = on }
+        .SetEffort { effort } => {
+            s.prefs.effort = effort.clone()
+            sessions.chat.set_effort(mut s.live, effort)
+            save_prefs(mut s)
+        }
+        .SetThoughts { on } => {
+            s.prefs.thoughts = on
+            s.show_thinking = on
+            s.flipped = Vec.new<u64>()
+            save_prefs(mut s)
+        }
+        .SetTheme { theme } => {
+            s.prefs.theme = move theme
+            save_prefs(mut s)
+        }
+        .SetAccent { accent } => {
+            s.prefs.accent = move accent
+            save_prefs(mut s)
+        }
+        .Reveal { key } => {
+            close_panels(mut s)
+            s.sidebar_open = true
+            if !contains(s.expanded, key) {
+                toggle(mut s.expanded, key)
+            }
+        }
+        .Detach { at } => { detach(mut s, at) }
+        .FoldersFound { lines } => {
+            for line in lines {
+                match sessions.files.parse_folder(line, s.home) {
+                    .Some(hit) => s.finding_into.push(move hit)
+                    .None => ()
+                }
+            }
+        }
+        .FoldersEnded => {
+            // La carpeta personal primero: es la que usa el inicio.
+            let list = Vec.new<sessions.files.Hit>()
+            list.push(sessions.files.folder_hit(s.home, 0u64, s.home))
+            sessions.files.sort_recent(mut s.finding_into)
+            for f in s.finding_into {
+                list.push(f.clone())
+            }
+            s.found = move list
+            s.finding_into = Vec.new<sessions.files.Hit>()
+            s.finding = false
+            refilter(mut s)
+        }
+        .UsageLines { lines } => {
+            sessions.usage.absorb(mut s.usage, mut s.usage_partial, lines)
+            s.usage_failed = false
+            if lines.len() > 0u64 && lines[lines.len() - 1u64].starts_with("fin ") {
+                s.usage_busy = false
+            }
+        }
+        .UsageFailed => {
+            s.usage_failed = true
+            s.usage_busy = false
+            s.usage_partial = Map.new<i64, u64>()
+        }
+        .UsageMonthly { on } => {
+            s.usage_monthly = on
+            s.usage_back = 0i64
+            s.usage_hover = 0i64
+        }
+        .UsageMove { by } => {
+            let to = s.usage_back + by
+            s.usage_back = if to < 0i64 { 0i64 } else { to }
+            s.usage_hover = 0i64
+        }
+        .UsageFold => { s.usage_open = !s.usage_open }
+        .UsageHover { day } => { s.usage_hover = day }
+        .AnswerValue { id, value } => { sessions.chat.answer_value(mut s.live, id, value) }
+        .AnswerConfirm { id, yes } => { sessions.chat.answer_confirm(mut s.live, id, yes) }
+        .AnswerCancel { id } => {
+            sessions.chat.cancel(mut s.live, id)
+            s.reply.set("")
+        }
+        .AnswerChanged { change } => { let _ = s.reply.apply_change(change) }
+        .AnswerSubmit { id } => {
+            let value = s.reply.value.clone()
+            sessions.chat.answer_value(mut s.live, id, value)
+            s.reply.set("")
+        }
+        .EngineLines { lines } => {
+            let busy = sessions.chat.is_busy(s.live)
+            for line in lines {
+                sessions.chat.feed(mut s.live, line)
+            }
+            // Al terminar la respuesta se actualiza en el momento, sin esperar la próxima vuelta.
+            if busy && !sessions.chat.is_busy(s.live) {
+                s.usage_ask = true
+                rescan(mut s, false)
+            }
+            // Gentle manda: si el modo cambió por otra vía, o no se pudo cambiar, el botón lo refleja.
+            if s.live_open {
+                show_live_mode(mut s)
+            }
+            take_returned(mut s)
+        }
+        .EngineEnded { detail } => {
+            sessions.chat.ended(mut s.live, detail)
+            take_returned(mut s)
+        }
+        .Reload => {
+            s.usage_ask = true
+            rescan(mut s, true)
+        }
+        .Refresh => {
+            cmds.after(std.time.millis(REFRESH_MS), .Refresh)
+            s.usage_ask = true
+            rescan(mut s, false)
+        }
+    }
+    move cmds
+}
+
+/// Devuelve al campo el texto que no llegó a enviarse, sin pisar lo que se esté escribiendo.
+priv fn take_returned(mut s: State) {
+    if s.live.returned.len > 0u64 {
+        if s.draft.value.len == 0u64 {
+            s.draft.set(s.live.returned)
+        }
+        s.live.returned = ""
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    draw_all(s, mut v, true)
+}
+
+/// La misma pantalla sin los ajustes: es lo que se difumina detrás de ellos.
+priv fn draw_behind(s: State, mut v: ui.View<Msg>) {
+    draw_all(s, mut v, false)
+}
+
+priv fn draw_all(s: State, mut v: ui.View<Msg>, settings: bool) {
+    let p = palette(s.prefs)
+    let typing = s.draft_focused || s.picker_focused || s.settings_open
+    let root_st = v.style(ui.Style { bg: .Some(p.bg) })
+    // Una pila: los ajustes se dibujan encima sin quitarle lugar al resto.
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
+        if s.picker_focused {
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .PickTyped)
+        } else if s.draft_focused && s.live_open && s.reply.value.len > 0u64 && s.live.asks.len() > 0u64 {
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .AnswerSubmit { id: s.live.asks[0u64].id.clone() })
+        } else if s.draft_focused {
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .Submit)
+        }
+        if !typing {
+            if !at_home(s) {
+                v.key(ui.KeyIn.Backspace, ui.Mods {}, .Back)
+            }
+            v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .ToggleThinking)
+            v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .Reload)
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            draw_sidebar(s, mut v, p)
+            v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                draw_topbar(s, mut v, p, at_home(s))
+                if s.live_open {
+                    draw_live(s, mut v, p)
+                } else if at_home(s) {
+                    draw_home(s, mut v, p)
+                } else {
+                    draw_thread(s, mut v, p)
+                }
+            }
+        }
+        // Lo que cae en un botón lo atiende el botón; acá llega el clic en cualquier otro lado.
+        let open = s.modes_open || s.picker_open
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+            match ev.kind {
+                .Down => if open { .Send(.ClosePanels) } else { .Pass }
+                _ => .Pass
+            }
+        })
+        if settings {
+            draw_settings(s, mut v, p)
+        }
+    }
+}
+
+/// Superficie oculta donde se dibuja lo que va detrás de los ajustes: en Linux la ventana visible no
+/// permite leer sus píxeles. Crearla es lo que más tarda, por eso se hace una vez y se reutiliza.
+priv fn open_hidden(w: ui.Scene<Msg>, photo: Vec<u8>) -> ui.Window needs { ui.WindowHost } {
+    let vp = w.vp()
+    let sh = ui.Window.open(vp.w, vp.h, "", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+    // Es la primera imagen de las dos superficies, así que recibe el mismo número.
+    if sh.is_open() && photo.len() == AVATAR_PX * AVATAR_PX * 4u64 {
+        let _ = sh.upload_image(photo[0u64..photo.len()], AVATAR_PX, AVATAR_PX)
+    }
+    sh
+}
+
+/// Dibuja la pantalla sin los ajustes en la superficie oculta y la devuelve difuminada.
+priv fn capture_behind(s: State, w: ui.Scene<Msg>, mut sh: ui.Window) -> sessions.backdrop.Picture needs { ui.WindowHost } {
+    let vp = w.vp()
+    sh.set_logical_size(vp.w.to_u32(), vp.h.to_u32())
+    let _ = sh.set_theme(if s.prefs.theme == "claro" { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+    let scene = ui.Scene.new<Msg>(vp.w, vp.h)
+    scene.prefer(.Instant)
+    let _ = scene.step_host_with(s, mut sh, draw_behind)
+    // Mismo punto de lectura que en la ventana.
+    let body = ui.key("root").child("body")
+    for id in [
+        live_scroll_id(),
+        body.child("main").child("thread_view").child(s.open_path),
+        body.child("barra").child("sidebar").child("workspaces"),
+        body.child("barra").child("plegada").child("workspaces"),
+    ] {
+        let at = w.scroll_of(id)
+        if at > 0.0 {
+            let _ = scene.eph.scroll_by(id, at, at, 0u64)
+        }
+    }
+    scene.invalidate()
+    let kind = scene.step_host_with(s, mut sh, draw_behind)
+    let _ = sh.present(mut scene, kind, false)
+    let size = sh.pixel_size()
+    let len = size.w.to_u64() * size.h.to_u64() * 4u64
+    let px = std.buf.filled<u8>(len, 0u8)
+    let into: [u8] = std.buf.slice_u8_mut(mut px, 0u64, len)
+    let got = sh.read_pixels(mut into)
+    sessions.backdrop.blur(into[0u64..got], size.w.to_u64(), size.h.to_u64())
+}
+
+/// Lleva el chat al final mientras llega texto, salvo que el usuario haya subido a leer.
+/// Devuelve el nuevo final del recorrido, que es la referencia para la próxima vuelta.
+pub fn follow_end(mut w: ui.Scene<Msg>, last_end: f32) -> f32 {
+    let vp = w.vp()
+    let id = live_scroll_id()
+    // El hilo ocupa el centro de la columna principal, a la derecha de la barra lateral.
+    let .Some(range) = w.scroll_range((vp.w + SIDEBAR_W) * 0.5, vp.h * 0.3) else { return last_end }
+    if range.key != id.bits {
+        return last_end
+    }
+    if range.most > last_end && w.scroll_of(id) >= last_end - 24.0 {
+        let _ = w.eph.scroll_by(id, range.most + 1.0, range.most, 0u64)
+        w.invalidate()
+    }
+    range.most
+}
+
+/// Pasa a Pi lo que el estado dejó pendiente y trae lo que haya llegado. `None` si no hay novedades.
+priv fn pump_engine(mut eng: sessions.engine.Engine, mut s: State) -> Option<Msg> needs { std.sys.Process, std.sys.Fs } {
+    match std.mem.replace<Option<sessions.chat.Launch>>(mut s.live.launch, Option.None) {
+        .Some(launch) => {
+            let failure = eng.start(launch, s.home, s.prefs.effort)
+            if failure.len > 0u64 {
+                return Option.Some(Msg.EngineEnded { detail: failure })
+            }
+        }
+        .None => ()
+    }
+    let lines = std.mem.replace<Vec<str>>(mut s.live.outbox, Vec.new<str>())
+    for line in lines {
+        // Si Pi murió, el fin de su salida lo informa la lectura de abajo.
+        let _ = eng.send(line)
+    }
+    let got = eng.poll()
+    if got.ended {
+        for line in got.lines {
+            sessions.chat.feed(mut s.live, line)
+        }
+        return Option.Some(Msg.EngineEnded { detail: got.detail.clone() })
+    }
+    if got.lines.len() == 0u64 {
+        return Option.None
+    }
+    Option.Some(Msg.EngineLines { lines: got.lines.clone() })
+}
+
+/// Mantiene el contador de tokens y le pide un conteo cuando hace falta.
+priv fn pump_usage(mut eng: sessions.engine.Engine, mut s: State) -> Option<Msg> needs { std.sys.Process } {
+    if s.usage_ask && !s.usage_busy {
+        s.usage_ask = false
+        if !eng.running() && !eng.run_usage(s.home) {
+            return Option.Some(Msg.UsageFailed)
+        }
+        s.usage_busy = true
+        let _ = eng.send("contar")
+    }
+    let got = eng.poll()
+    if got.ended {
+        return Option.Some(Msg.UsageFailed)
+    }
+    if got.lines.len() == 0u64 { Option.None } else { Option.Some(Msg.UsageLines { lines: got.lines.clone() }) }
+}
+
+/// Busca carpetas con `find`, sin trabar la ventana.
+priv fn pump_folders(mut eng: sessions.engine.Engine, mut s: State) -> Option<Msg> needs { std.sys.Process } {
+    if s.find_ask {
+        s.find_ask = false
+        s.finding_into = Vec.new<sessions.files.Hit>()
+        if !eng.run("find", sessions.files.find_folder_args(s.home)) {
+            return Option.Some(Msg.FoldersEnded)
+        }
+    }
+    let got = eng.poll()
+    if got.ended {
+        for line in got.lines {
+            match sessions.files.parse_folder(line, s.home) {
+                .Some(hit) => s.finding_into.push(move hit)
+                .None => ()
+            }
+        }
+        return Option.Some(Msg.FoldersEnded)
+    }
+    if got.lines.len() == 0u64 { Option.None } else { Option.Some(Msg.FoldersFound { lines: got.lines.clone() }) }
+}
+
+/// Abre el selector de archivos del sistema y trae lo elegido.
+priv fn pump_chooser(mut eng: sessions.engine.Engine, mut s: State) -> Option<Msg> needs { std.sys.Process } {
+    if s.browse_ask {
+        s.browse_ask = false
+        if !eng.run("sh", sessions.files.chooser_args(new_chat_cwd(s))) {
+            let lines = Vec.new<str>()
+            lines.push(sessions.files.NO_CHOOSER.clone())
+            return Option.Some(Msg.Chosen { lines: move lines, ended: true })
+        }
+    }
+    let got = eng.poll()
+    if got.lines.len() == 0u64 && !got.ended { Option.None } else { Option.Some(Msg.Chosen { lines: got.lines.clone(), ended: got.ended }) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
+        if (std.sys.Env.arg(0u64) ?? "") == "--uso" {
+            sessions.usage.serve(std.sys.Env.arg(1u64) ?? "")
+            return 0u8
+        }
+        let state = initial_state()
+        state.greeting = (std.time.wall_ns() / 1000000000i64).to_u64()
+        state.context_limit = try { sessions.engine.context_limit(sessions.engine.profile_json())? } catch { std.json.Bad { .. } => 0u64 }
+        let sh = ui.Window.open(1180.0, 760.0, "Sesiones Pi", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() {
+            return 2u8
+        }
+        defer sh.close()
+        let photo: Vec<u8> = std.sys.Fs.read(sessions.engine.avatar_file()) ?? Vec.new<u8>()
+        if photo.len() == AVATAR_PX * AVATAR_PX * 4u64 {
+            state.avatar = sh.upload_image(photo[0u64..photo.len()], AVATAR_PX, AVATAR_PX)
+        }
+        let w = ui.Scene.new<Msg>(1180.0, 760.0)
+        ui.dispatch_with(mut w, mut state, .Start, draw, |mut s, move msg, move cmds| {
+            handle(mut s, move msg, move cmds)
+        })
+        let eng = sessions.engine.Engine.new()
+        let counter = sessions.engine.Engine.new()
+        let finder = sessions.engine.Engine.new()
+        let chooser = sessions.engine.Engine.new()
+        let events = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let live_end: f32 = 0.0
+        let hidden_ready = false
+        let light = false
+        let behind = ""
+        let hidden = ui.Window.headless(.Dark)
+        // Mismo ciclo que `Window.run_with`, abierto para atender a Pi y mover el scroll entre cuadros.
+        loop {
+            if w.vp().w != state.width {
+                state.width = w.vp().w
+                w.invalidate()
+            }
+            if light != (state.prefs.theme == "claro") {
+                light = !light
+                let _ = sh.set_theme(if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+                w.invalidate()
+            }
+            // Se vuelve a capturar si cambian los colores o el tamaño. Otros cambios casi no se notan
+            // difuminados, y capturar en medio de una animación la corta.
+            let look = if state.settings_open { "${state.prefs.theme} ${state.prefs.accent} ${w.vp().w} ${w.vp().h}" } else { "" }
+            if look != behind {
+                if look != "" {
+                    let picture = capture_behind(state, w, mut hidden)
+                    state.backdrop = if picture.rgba.is_empty() {
+                        ui.ImageId.none()
+                    } else {
+                        sh.replace_image(state.backdrop, picture.rgba[0u64..picture.rgba.len()], picture.w, picture.h)
+                    }
+                    w.invalidate()
+                }
+                behind = move look
+            }
+            let kind = w.step_host_with(state, mut sh, draw)
+            let active = w.wants_frame()
+            if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() || sh.needs_active_disarm(active) {
+                let _ = sh.present(mut w, kind, active)
+            }
+            if !hidden_ready {
+                // Con la ventana ya a la vista; el primer dibujo también se paga acá.
+                hidden_ready = true
+                hidden = open_hidden(w, photo)
+                let _ = capture_behind(state, w, mut hidden)
+            }
+            live_end = if state.live_open { follow_end(mut w, live_end) } else { 0.0 }
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
+            let open = sh.poll_inputs_with(16u64, mut into, mut w, mut state, ui.OutlineText {}, draw, |mut s, move msg, move cmds| {
+                handle(mut s, move msg, move cmds)
+            })
+            if !open || w.quit {
+                break
+            }
+            match pump_engine(mut eng, mut state) {
+                .Some(msg) => ui.dispatch_with(mut w, mut state, move msg, draw, |mut s, move m, move cmds| {
+                    handle(mut s, move m, move cmds)
+                })
+                .None => ()
+            }
+            match pump_usage(mut counter, mut state) {
+                .Some(msg) => ui.dispatch_with(mut w, mut state, move msg, draw, |mut s, move m, move cmds| {
+                    handle(mut s, move m, move cmds)
+                })
+                .None => ()
+            }
+            match pump_folders(mut finder, mut state) {
+                .Some(msg) => ui.dispatch_with(mut w, mut state, move msg, draw, |mut s, move m, move cmds| {
+                    handle(mut s, move m, move cmds)
+                })
+                .None => ()
+            }
+            match pump_chooser(mut chooser, mut state) {
+                .Some(msg) => ui.dispatch_with(mut w, mut state, move msg, draw, |mut s, move m, move cmds| {
+                    handle(mut s, move m, move cmds)
+                })
+                .None => ()
+            }
+        }
+        hidden.close()
+        chooser.close()
+        finder.close()
+        counter.close()
+        eng.close()
+        0u8
+    }
+}
