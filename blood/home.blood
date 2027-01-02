@@ -1,0 +1,434 @@
+/// Inicio: saludo, campo para empezar y uso de tokens.
+namespace sessions
+
+/// Paso máximo de cada día en la grilla anual y de cada barra en la mensual. En ventanas angostas
+/// se achican para que el período entre completo.
+const CELL_STEP_MAX: f32 = 14.0
+const BAR_STEP_MAX: f32 = 25.0
+const DAY_LABELS_W: f32 = 32.0
+/// Ancho de la tarjeta a partir del cual título y controles entran en un solo renglón.
+const WIDE_CARD: f32 = 740.0
+const BAR_H: f32 = 80.0
+const MONTH_H: f32 = 116.0
+const MONTH_NAMES_H: f32 = 18.0
+const INFO_H: f32 = 38.0
+
+priv fn greetings() -> Vec<str> {
+    let out = Vec.new<str>()
+    for g in [
+        "¿Volvemos a codear?",
+        "¿Qué construimos hoy?",
+        "¿Retomamos donde lo dejamos?",
+        "¿Vamos por el próximo commit?",
+        "¿Qué idea hacemos realidad hoy?",
+        "¿Seguimos dándole forma al proyecto?",
+        "¿Qué función terminamos hoy?",
+        "¿Y si hoy lo dejamos funcionando?",
+        "¿Qué problema resolvemos ahora?",
+        "¿Damos otro paso en el proyecto?",
+    ] {
+        out.push(g.clone())
+    }
+    out
+}
+
+pub fn greeting(at: u64) -> str {
+    let all = greetings()
+    all[at % all.len()].clone()
+}
+
+/// Cuenta lo que se ve en la barra lateral, no todo lo que Pi tiene guardado.
+priv fn status_line(s: State) -> str {
+    let count = 0u64
+    for ws in s.workspaces {
+        count += ws.rows.len()
+    }
+    let sessions_txt = sessions.model.counted(count, "sesión", "sesiones")
+    let workspaces_txt = sessions.model.counted(s.workspaces.len(), "workspace", "workspaces")
+    "${sessions_txt} · ${workspaces_txt}"
+}
+
+priv fn draw_home(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let home_st = v.style(ui.Style { clip_children: true })
+    let heading_st = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.aligned(34.0, ui.FACE_REGULAR, .Center)
+    })
+    let status_st = v.style(ui.Style {
+        color: .Some(p.faint)
+        font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center)
+    })
+    v.col("home", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 20.0
+        align: .Center
+        justify: .Center
+        pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 40.0 }
+        style: home_st
+    }) { mut v =>
+        v.text_box("heading_txt", greeting(s.greeting), .Fill, .Hug, heading_st)
+        draw_attached(s, mut v, p, 680.0)
+        draw_composer(s, mut v, p, "Preguntá lo que quieras", 680.0)
+        draw_draft_error(s, mut v, p)
+        // El panel abierto ocupa el lugar del uso de tokens para que todo entre en la ventana. Uno
+        // se desvanece sobre el otro mientras la altura pasa de la de uno a la del otro.
+        let motion = panel_motion(s, mut v)
+        let card_h = v.spring("uso_alto", usage_height(s), ui.motion.REFLOW)
+        let rest_h = card_h + 20.0 + INFO_H
+        let h = rest_h + (motion.modes_h - rest_h) * motion.modes + (motion.folders_h - rest_h) * motion.folders
+        let shown = 1.0 - motion.modes - motion.folders
+        v.stack("panel", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: h }, align: .Center, style: clip_style(mut v) }) { mut v =>
+            if shown > 0.0 {
+                let rest_st = v.style(ui.Style { opacity: shown })
+                v.col("resto", ui.Box { w: .Fill, h: .Hug, gap: 20.0, align: .Center, style: rest_st }) { mut v =>
+                    draw_usage(s, mut v, p, card_h)
+                    v.col("info", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: INFO_H }, gap: 6.0 }) { mut v =>
+                        v.text_box("cwd", "Pi va a trabajar en ${place_name(s)}", .Fill, ui.Sizing.Fixed { pt: 16.0 }, status_st)
+                        v.text_box("status", status_line(s), .Fill, ui.Sizing.Fixed { pt: 16.0 }, status_st)
+                    }
+                }
+            }
+            v.col("centro", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.stack("paneles", ui.Box { w: .Fill, h: .Hug, max_w: 680.0 }) { mut v =>
+                    draw_panels(s, mut v, p, motion)
+                }
+            }
+        }
+    }
+}
+
+/// Dónde va a trabajar Pi. Sin workspace elegido es la carpeta personal, con el nombre del usuario.
+priv fn place_name(s: State) -> str {
+    let cwd = new_chat_cwd(s)
+    if cwd == s.home { sessions.model.workspace_name(cwd) } else { sessions.model.short_path(cwd, s.home) }
+}
+
+/// Ancho útil dentro de la tarjeta de uso.
+pub fn usage_width(s: State) -> f32 {
+    let side = if s.sidebar_open { SIDEBAR_W } else { RAIL_W }
+    let card = s.width - side - 48.0
+    (if card > 812.0 { 812.0 } else { card }) - 34.0
+}
+
+/// Lado de la celda de un día, con su separación, para que entren `weeks` semanas.
+pub fn cell_step(s: State, weeks: u64) -> f32 {
+    fit((usage_width(s) - DAY_LABELS_W) / weeks.to_f32(), CELL_STEP_MAX)
+}
+
+/// Medio punto de precisión alcanza y evita bordes borrosos.
+priv fn fit(step: f32, most: f32) -> f32 {
+    let halves = (step * 2.0).to_i64().to_f32() * 0.5
+    if halves > most { most } else if halves < 4.0 { 4.0 } else { halves }
+}
+
+/// Período a la vista: año y mes, retrocediendo `back` años o meses desde hoy.
+priv fn usage_period(s: State) -> std.time.Date {
+    let today = std.time.civil_from_days(s.usage.today)
+    let months = if s.usage_monthly { s.usage_back } else { s.usage_back * 12i64 }
+    std.time.add_months(today, 0i64 - months)
+}
+
+/// Primer día y fin del período a la vista.
+pub fn usage_span(s: State) -> (i64, i64) {
+    let d = usage_period(s)
+    if s.usage_monthly { sessions.usage.month_span(d.year, d.month) } else { sessions.usage.year_span(d.year) }
+}
+
+priv fn usage_has_before(s: State) -> bool {
+    let (from, _) = usage_span(s)
+    for day in s.usage.days.keys() {
+        if day < from {
+            return true
+        }
+    }
+    false
+}
+
+/// De casi blanco, con poco uso, al acento intenso. Gris si no hubo uso.
+priv fn heat(level: u64, p: Palette) -> ui.Color {
+    if level == 0u64 {
+        return p.active
+    }
+    let steps = if p.light { [0.28f32, 0.52, 0.76, 1.0] } else { [0.12f32, 0.38, 0.7, 1.0] }
+    ui.Color.mix_srgb(p.white, p.deep, steps[level - 1u64])
+}
+
+/// Alto de la tarjeta de uso según lo que muestra; la animación necesita saberlo de antemano.
+priv fn usage_height(s: State) -> f32 {
+    let head: f32 = 24.0 + 30.0
+    if !s.usage.ready || !s.usage_open {
+        return head
+    }
+    let controls = if usage_width(s) >= WIDE_CARD { 0.0 } else { 40.0 }
+    let chart = if s.usage_monthly { MONTH_H } else { MONTH_NAMES_H + cell_step(s, year_weeks(s)) * 7.0 }
+    head + controls + 26.0 + 10.0 + chart + 26.0
+}
+
+/// Columnas de la grilla anual.
+priv fn year_weeks(s: State) -> u64 {
+    let year = usage_period(s).year
+    let (_, to) = sessions.usage.year_span(year)
+    let (last, _) = sessions.usage.grid_cell(to - 1i64, year)
+    last + 1u64
+}
+
+priv fn draw_usage(s: State, mut v: ui.View<Msg>, p: Palette, height: f32) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        border: .Some(p.line)
+        border_w: 1.0
+        radius: 14.0
+        pad: ui.Insets { left: 20.0, top: 12.0, right: 14.0, bottom: 12.0 }
+        clip_children: true
+    })
+    let title_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let note_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR), clip_children: true })
+    let heading_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+
+    let wide = usage_width(s) >= WIDE_CARD
+    // Mientras se pliega, el contenido sigue a la vista y se desvanece.
+    let seen = v.spring("uso_ver", if s.usage.ready && s.usage_open { 1.0 } else { 0.0 }, ui.motion.REFLOW)
+    let body_st = v.style(ui.Style { opacity: seen })
+    v.col("uso", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: height }, max_w: 812.0, gap: 10.0, style: card_st }) { mut v =>
+        v.row("cabeza", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 30.0 }, align: .Center, gap: 12.0 }) { mut v =>
+            v.text_box("titulo", "Uso de tokens", .Hug, .Hug, title_st)
+            if !s.usage.ready {
+                let msg = if s.usage_failed { "No se pudo contar" } else { "Contando" }
+                v.text_box("estado", msg, .Fill, .Hug, note_st)
+            } else {
+                let today = std.time.civil_from_days(s.usage.today)
+                let (m0, m1) = sessions.usage.month_span(today.year, today.month)
+                usage_total(mut v, "hoy", "Hoy", sessions.usage.on_day(s.usage, s.usage.today), p)
+                usage_total(mut v, "mes", "Este mes", sessions.usage.between(s.usage, m0, m1), p)
+                usage_total(mut v, "total", "Total", sessions.usage.total(s.usage), p)
+                v.spacer("aire", .Fill, ui.Sizing.Fixed { pt: 1.0 })
+            }
+            if wide {
+                draw_usage_controls(s, mut v, p)
+            }
+            usage_fold(s, mut v, p)
+        }
+        if !wide && s.usage.ready && s.usage_open {
+            draw_usage_controls(s, mut v, p)
+        }
+        if s.usage.ready && seen > 0.0 {
+            v.col("cuerpo", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: body_st }) { mut v =>
+                v.text_box("resumen", usage_heading(s), .Fill, ui.Sizing.Fixed { pt: 16.0 }, heading_st)
+                if s.usage_monthly {
+                    draw_month(s, mut v, p)
+                } else {
+                    draw_year(s, mut v, p)
+                }
+                v.row("pie", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 16.0 }, align: .Center, gap: 5.0 }) { mut v =>
+                    let detail = if s.usage_hover > 0i64 { sessions.usage.day_line(s.usage, s.usage_hover) } else { "Incluye subagentes y contexto en caché" }
+                    v.text_box("detalle", detail, .Fill, .Hug, note_st)
+                    let (from, to) = usage_span(s)
+                    let (least, most) = sessions.usage.extremes(s.usage, from, to)
+                    if most > 0u64 {
+                        v.text_box("min", "Mín. ${sessions.model.format_count(least)}", .Hug, .Hug, note_st)
+                        for l in 1..5u64 {
+                            let sw_st = v.style(ui.Style { bg: .Some(heat(l, p)), radius: 2.0 })
+                            v.row_ix(l, ui.Box { w: ui.Sizing.Fixed { pt: 10.0 }, h: ui.Sizing.Fixed { pt: 10.0 }, style: sw_st }) { mut v => () }
+                        }
+                        v.text_box("max", "Máx. ${sessions.model.format_count(most)}", .Hug, .Hug, note_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn usage_fold(s: State, mut v: ui.View<Msg>, p: Palette) {
+    icon_button(mut v, "plegar", if s.usage_open { Glyph.Up } else { Glyph.Down }, p.sidebar, p, Msg.UsageFold)
+}
+
+/// Flechas de período y vista anual o mensual.
+priv fn draw_usage_controls(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let period_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center) })
+    v.row("control", ui.Box { w: .Hug, h: ui.Sizing.Fixed { pt: 30.0 }, align: .Center, gap: 2.0 }) { mut v =>
+        if s.usage.ready && s.usage_open {
+            let d = usage_period(s)
+            let label = if s.usage_monthly {
+                let month = sessions.usage.month_name(d.month)
+                "${month[0u64..3u64]} ${d.year}"
+            } else {
+                "${d.year}"
+            }
+            usage_arrow(mut v, "antes", Glyph.Left, usage_has_before(s), p, 1i64)
+            v.text_box("periodo", label, ui.Sizing.Fixed { pt: if s.usage_monthly { 62.0 } else { 40.0 } }, .Hug, period_st)
+            usage_arrow(mut v, "despues", Glyph.Right, s.usage_back > 0i64, p, -1i64)
+            period_button(mut v, "ver_anio", "Año", !s.usage_monthly, p, Msg.UsageMonthly { on: false })
+            period_button(mut v, "ver_mes", "Mes", s.usage_monthly, p, Msg.UsageMonthly { on: true })
+        }
+    }
+}
+
+/// Encabezado del período, como el de GitHub: total, días con uso y racha más larga.
+pub fn usage_heading(s: State) -> str {
+    let d = usage_period(s)
+    let (from, to) = usage_span(s)
+    let when = if s.usage_monthly { "${sessions.usage.month_name(d.month)} de ${d.year}" } else { "${d.year}" }
+    let active = sessions.usage.active_days(s.usage, from, to)
+    if active == 0u64 {
+        return "Sin uso en ${when}"
+    }
+    let tokens = sessions.model.format_count(sessions.usage.between(s.usage, from, to))
+    let days = sessions.model.counted(active, "día activo", "días activos")
+    let streak = sessions.model.counted(sessions.usage.longest_streak(s.usage, from, to), "día", "días")
+    "${tokens} tokens en ${when} · ${days} · racha más larga: ${streak}"
+}
+
+/// Flecha de período; sin más datos en esa dirección queda apagada y no responde.
+priv fn usage_arrow(mut v: ui.View<Msg>, key: str, g: Glyph, on: bool, p: Palette, by: i64) {
+    if on {
+        icon_button(mut v, key, g, p.sidebar, p, Msg.UsageMove { by: by })
+        return
+    }
+    v.row(key, ui.Box { w: ui.Sizing.Fixed { pt: 30.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, align: .Center, justify: .Center }) { mut v =>
+        icon(mut v, "ic", g, 16.0, p.line)
+    }
+}
+
+priv fn usage_total(mut v: ui.View<Msg>, key: str, label: str, tokens: u64, p: Palette) {
+    let lbl_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    let num_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.5, ui.FACE_BOLD) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+        v.text_box("lbl", label, .Hug, .Hug, lbl_st)
+        v.text_box("num", sessions.model.format_count(tokens), .Hug, .Hug, num_st)
+    }
+}
+
+priv fn period_button(mut v: ui.View<Msg>, key: str, label: str, on: bool, p: Palette, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { p.active } else { p.sidebar })
+        hover_bg: .Some(p.active)
+        pressed_bg: .Some(p.active)
+        corners: .Capsule
+        pad: ui.Insets.xy(11.0, 0.0)
+    })
+    let txt_st = v.style(ui.Style { color: .Some(if on { p.text } else { p.muted }), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    v.row(key, ui.Box { w: .Hug, h: ui.Sizing.Fixed { pt: 28.0 }, align: .Center, style: st }) { mut v =>
+        v.text_box("lbl", label, .Hug, .Hug, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+/// Un cuadrado por día: las columnas son semanas y las filas van de lunes a domingo.
+priv fn draw_year(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let year = usage_period(s).year
+    let (from, to) = sessions.usage.year_span(year)
+    let (least, most) = sessions.usage.extremes(s.usage, from, to)
+    let last_col = year_weeks(s) - 1u64
+    let step = cell_step(s, last_col + 1u64)
+    let side = step * 0.79
+    let lbl_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(10.5, ui.FACE_REGULAR) })
+    let hovered = s.usage_hover
+    v.row("anual", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.col("dias", ui.Box { w: ui.Sizing.Fixed { pt: DAY_LABELS_W }, h: .Hug, gap: 0.0 }) { mut v =>
+            v.spacer("aire", .Fill, ui.Sizing.Fixed { pt: MONTH_NAMES_H })
+            for name in ["Lun", "Mié", "Vie"] {
+                v.text_box(name, name, .Fill, ui.Sizing.Fixed { pt: step * 2.0 }, lbl_st)
+            }
+        }
+        v.col("grilla", ui.Box { w: .Hug, h: .Hug, gap: 0.0 }) { mut v =>
+            v.row("meses", ui.Box { w: .Hug, h: ui.Sizing.Fixed { pt: MONTH_NAMES_H }, gap: 0.0 }) { mut v =>
+                let names = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
+                let day = from
+                for i in 0..12u64 {
+                    let next = std.time.days_from_civil(std.time.add_months(std.time.civil_from_days(day), 1i64))
+                    let (at, _) = sessions.usage.grid_cell(day, year)
+                    let end = if i == 11u64 {
+                        last_col + 1u64
+                    } else {
+                        let (col, _) = sessions.usage.grid_cell(next, year)
+                        col
+                    }
+                    v.text_box(names[i], names[i], ui.Sizing.Fixed { pt: (end - at).to_f32() * step }, .Hug, lbl_st)
+                    day = next
+                }
+            }
+            v.row("semanas", ui.Box { w: .Hug, h: .Hug, gap: 0.0 }) { mut v =>
+                let lead = sessions.usage.week_row(from)
+                for col in 0..last_col + 1u64 {
+                    v.canvas_static("s${col}", ui.Size { w: step, h: step * 7.0 }, |mut c| {
+                        for row in 0..7u64 {
+                            let at = col * 7u64 + row
+                            if at >= lead {
+                                let day = from + (at - lead).to_i64()
+                                if day < to {
+                                    let l = sessions.usage.level(sessions.usage.on_day(s.usage, day), least, most)
+                                    let y = row.to_f32() * step + side * 0.5
+                                    let ink = if day == hovered { p.mark } else { heat(l, p) }
+                                    let st = ui.canvas.StrokeStyle { width: side, ink: ink }
+                                    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(side, y), st)
+                                }
+                            }
+                        }
+                    })
+                }
+            }
+            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                match ev.kind {
+                    .Move => {
+                        let day = year_day_at(ev.x, ev.y, step, from, to)
+                        if day == hovered { .Pass } else { .Send(.UsageHover { day: day }) }
+                    }
+                    .Leave => .Send(.UsageHover { day: 0i64 })
+                    _ => .Pass
+                }
+            })
+        }
+    }
+}
+
+/// Día bajo el puntero en la grilla anual, o 0 si no hay ninguno.
+pub fn year_day_at(x: f32, y: f32, step: f32, from: i64, to: i64) -> i64 {
+    if x < 0.0 || y < 0.0 || y >= step * 7.0 {
+        return 0i64
+    }
+    let col = (x / step).to_i64()
+    let row = (y / step).to_i64()
+    let day = from + col * 7i64 + row - sessions.usage.week_row(from).to_i64()
+    if day >= from && day < to { day } else { 0i64 }
+}
+
+/// Una barra por día del mes, proporcional al día de mayor uso.
+priv fn draw_month(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let (from, to) = usage_span(s)
+    let (least, most) = sessions.usage.extremes(s.usage, from, to)
+    let hovered = s.usage_hover
+    let step = fit(usage_width(s) / (to - from).to_f32(), BAR_STEP_MAX)
+    let bar = step * 0.6
+    let lbl_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(10.0, ui.FACE_REGULAR) })
+    v.row("mensual", ui.Box { w: .Hug, h: ui.Sizing.Fixed { pt: MONTH_H }, align: .End, gap: 0.0 }) { mut v =>
+        for day in from..to {
+            let n = (day - from).to_u64() + 1u64
+            let tokens = sessions.usage.on_day(s.usage, day)
+            v.col_ix(n, ui.Box { w: ui.Sizing.Fixed { pt: step }, h: .Hug, gap: 4.0 }) { mut v =>
+                v.canvas_static("barra", ui.Size { w: bar, h: BAR_H }, |mut c| {
+                    let share = if most == 0u64 { 0.0 } else { tokens.to_f32() / most.to_f32() }
+                    let h = if tokens == 0u64 { 2.0 } else if share * BAR_H < 4.0 { 4.0 } else { share * BAR_H }
+                    let base = heat(sessions.usage.level(tokens, least, most), p)
+                    let ink = if day == hovered { p.mark } else { base }
+                    let x = bar * 0.5
+                    c.line(ui.canvas.Pt.new(x, BAR_H - h), ui.canvas.Pt.new(x, BAR_H), ui.canvas.StrokeStyle { width: bar, ink: ink })
+                })
+                // Con barras finas los números se pisan: queda uno cada cinco.
+                let shown = step >= 16.0 || n == 1u64 || n % 5u64 == 0u64
+                v.text_box("n", if shown { "${n}" } else { " " }, .Fill, .Hug, lbl_st)
+            }
+        }
+    }
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        match ev.kind {
+            .Move => {
+                let at = from + (ev.x / step).to_i64()
+                let day = if ev.x >= 0.0 && at < to { at } else { 0i64 }
+                if day == hovered { .Pass } else { .Send(.UsageHover { day: day }) }
+            }
+            .Leave => .Send(.UsageHover { day: 0i64 })
+            _ => .Pass
+        }
+    })
+}
