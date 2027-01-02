@@ -1,0 +1,344 @@
+/// Paleta, iconos y botones compartidos por todas las pantallas.
+namespace sessions
+
+const NAV_ROW_H: f32 = 36.0
+const TAU: f32 = 6.2831855
+
+@derive(Copy)
+priv struct Palette {
+    bg: ui.Color
+    sidebar: ui.Color
+    surface: ui.Color
+    active: ui.Color
+    hover: ui.Color
+    line: ui.Color
+    field_line: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    faint: ui.Color
+    accent: ui.Color
+    white: ui.Color
+    amber: ui.Color
+    /// Acento más intenso: el máximo del calendario.
+    deep: ui.Color
+    /// Día señalado en el calendario; contrasta con el acento.
+    mark: ui.Color
+    light: bool
+    red: ui.Color
+}
+
+/// Acento elegido y su versión más intensa.
+priv fn accent_inks(id: str) -> (ui.Color, ui.Color) {
+    let (ink, deep) = if id == "azul" {
+        (0x3b82f6u32, 0x1d64eau32)
+    } else if id == "verde" {
+        (0x10a37fu32, 0x0a8c6bu32)
+    } else if id == "naranja" {
+        (0xf0731au32, 0xdb5a05u32)
+    } else if id == "rosa" {
+        (0xec4899u32, 0xdb2a82u32)
+    } else {
+        (0x8b5cf6u32, 0x7a35eau32)
+    }
+    (ui.Color.from_rgb(ink, 1.0), ui.Color.from_rgb(deep, 1.0))
+}
+
+priv fn rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+priv fn palette(prefs: sessions.prefs.Prefs) -> Palette {
+    let (accent, deep) = accent_inks(prefs.accent)
+    let orange = prefs.accent == "naranja"
+    if prefs.theme == "claro" {
+        return Palette {
+            bg: rgb(0xffffffu32)
+            sidebar: rgb(0xf7f7f8u32)
+            surface: rgb(0xf4f4f5u32)
+            active: rgb(0xe2e2e6u32)
+            hover: rgb(0xebebeeu32)
+            line: rgb(0xe2e2e6u32)
+            field_line: rgb(0xcfcfd5u32)
+            text: rgb(0x18181bu32)
+            muted: rgb(0x5b5b64u32)
+            faint: rgb(0x767680u32)
+            accent: accent
+            white: rgb(0xffffffu32)
+            amber: rgb(0xa75a00u32)
+            deep: deep
+            mark: if orange { rgb(0x2563ebu32) } else { rgb(0xf59e0bu32) }
+            light: true
+            red: rgb(0xd02525u32)
+        }
+    }
+    let black = prefs.theme == "negro"
+    Palette {
+        bg: rgb(if black { 0x000000u32 } else { 0x0d0d0du32 })
+        sidebar: rgb(if black { 0x0b0b0bu32 } else { 0x171717u32 })
+        surface: rgb(if black { 0x141414u32 } else { 0x1e1e1eu32 })
+        active: rgb(if black { 0x242424u32 } else { 0x2a2a2au32 })
+        hover: rgb(if black { 0x191919u32 } else { 0x212121u32 })
+        line: rgb(if black { 0x242424u32 } else { 0x2a2a2au32 })
+        field_line: rgb(if black { 0x2e2e2eu32 } else { 0x333333u32 })
+        text: rgb(0xecececu32)
+        muted: rgb(0x9b9b9bu32)
+        faint: rgb(0x6b6b6bu32)
+        accent: accent
+        white: rgb(0xffffffu32)
+        amber: rgb(0xf5b942u32)
+        deep: deep
+        mark: if orange { rgb(0x60a5fau32) } else { rgb(0xf5b942u32) }
+        light: false
+        red: rgb(0xf87171u32)
+    }
+}
+
+/// Iconos de trazo. Se dibujan a mano porque en Linux los símbolos con nombre caen a texto
+/// (la lupa, por ejemplo, termina siendo un signo de pregunta).
+@derive(Copy)
+priv enum Glyph {
+    Home
+    Search
+    Panel
+    Clock
+    Plus
+    Send
+    Stop
+    Spark
+    Shield
+    Folder
+    Left
+    Right
+    Up
+    Down
+    Close
+    Picture
+    Page
+    Sheet
+    Person
+    Palette
+    Gauge
+    Keys
+}
+
+/// Segmento en una grilla de 16 x 16 escalada por `u`.
+priv fn seg(mut c: ui.canvas.Ctx, u: f32, x0: f32, y0: f32, x1: f32, y1: f32, st: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(x0 * u, y0 * u), ui.canvas.Pt.new(x1 * u, y1 * u), st)
+}
+
+priv fn curve(mut c: ui.canvas.Ctx, u: f32, x: f32, y: f32, r: f32, a0: f32, a1: f32, st: ui.canvas.StrokeStyle) {
+    c.arc(ui.canvas.Pt.new(x * u, y * u), r * u, a0, a1, st)
+}
+
+/// Lado cóncavo de una estrella de cuatro puntas.
+priv fn flare(mut c: ui.canvas.Ctx, u: f32, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, st: ui.canvas.StrokeStyle) {
+    c.quad_bezier(ui.canvas.Pt.new(x0 * u, y0 * u), ui.canvas.Pt.new(cx * u, cy * u), ui.canvas.Pt.new(x1 * u, y1 * u), st)
+}
+
+priv fn paint_glyph(mut c: ui.canvas.Ctx, g: Glyph, size: f32, ink: ui.Color) {
+    let u = size / 16.0
+    let st = ui.canvas.StrokeStyle { width: 1.4, ink: ink, caps: ui.CAP_ROUND }
+    match g {
+        .Home => {
+            seg(mut c, u, 2.5, 7.5, 8.0, 3.0, st)
+            seg(mut c, u, 8.0, 3.0, 13.5, 7.5, st)
+            seg(mut c, u, 4.0, 6.5, 4.0, 13.0, st)
+            seg(mut c, u, 4.0, 13.0, 12.0, 13.0, st)
+            seg(mut c, u, 12.0, 13.0, 12.0, 6.5, st)
+        }
+        .Search => {
+            curve(mut c, u, 7.0, 7.0, 4.5, 0.0, TAU, st)
+            seg(mut c, u, 10.4, 10.4, 13.5, 13.5, st)
+        }
+        .Panel => {
+            seg(mut c, u, 2.5, 3.0, 13.5, 3.0, st)
+            seg(mut c, u, 13.5, 3.0, 13.5, 13.0, st)
+            seg(mut c, u, 13.5, 13.0, 2.5, 13.0, st)
+            seg(mut c, u, 2.5, 13.0, 2.5, 3.0, st)
+            seg(mut c, u, 6.5, 3.0, 6.5, 13.0, st)
+        }
+        .Clock => {
+            curve(mut c, u, 8.0, 8.0, 5.5, 0.0, TAU, st)
+            seg(mut c, u, 8.0, 5.0, 8.0, 8.0, st)
+            seg(mut c, u, 8.0, 8.0, 10.5, 9.5, st)
+        }
+        .Plus => {
+            seg(mut c, u, 8.0, 2.5, 8.0, 13.5, st)
+            seg(mut c, u, 2.5, 8.0, 13.5, 8.0, st)
+        }
+        .Send => {
+            seg(mut c, u, 8.0, 13.0, 8.0, 3.2, st)
+            seg(mut c, u, 3.8, 7.4, 8.0, 3.2, st)
+            seg(mut c, u, 8.0, 3.2, 12.2, 7.4, st)
+        }
+        .Stop => {
+            for i in 0..8u64 {
+                let y = 4.5 + i.to_f32()
+                seg(mut c, u, 4.8, y, 11.2, y, st)
+            }
+        }
+        .Spark => {
+            flare(mut c, u, 6.5, 2.5, 6.9, 8.6, 12.5, 9.0, st)
+            flare(mut c, u, 12.5, 9.0, 6.9, 9.4, 6.5, 15.0, st)
+            flare(mut c, u, 6.5, 15.0, 6.1, 9.4, 0.8, 9.0, st)
+            flare(mut c, u, 0.8, 9.0, 6.1, 8.6, 6.5, 2.5, st)
+            seg(mut c, u, 13.0, 1.5, 13.0, 5.1, st)
+            seg(mut c, u, 11.2, 3.3, 14.8, 3.3, st)
+        }
+        .Shield => {
+            seg(mut c, u, 8.0, 2.0, 13.0, 4.0, st)
+            seg(mut c, u, 13.0, 4.0, 13.0, 8.2, st)
+            flare(mut c, u, 13.0, 8.2, 12.6, 12.0, 8.0, 14.0, st)
+            flare(mut c, u, 8.0, 14.0, 3.4, 12.0, 3.0, 8.2, st)
+            seg(mut c, u, 3.0, 8.2, 3.0, 4.0, st)
+            seg(mut c, u, 3.0, 4.0, 8.0, 2.0, st)
+        }
+        .Folder => {
+            seg(mut c, u, 2.0, 3.5, 6.2, 3.5, st)
+            seg(mut c, u, 6.2, 3.5, 7.8, 5.3, st)
+            seg(mut c, u, 7.8, 5.3, 14.0, 5.3, st)
+            seg(mut c, u, 14.0, 5.3, 14.0, 12.8, st)
+            seg(mut c, u, 14.0, 12.8, 2.0, 12.8, st)
+            seg(mut c, u, 2.0, 12.8, 2.0, 3.5, st)
+        }
+        .Left => {
+            seg(mut c, u, 9.8, 4.0, 5.8, 8.0, st)
+            seg(mut c, u, 5.8, 8.0, 9.8, 12.0, st)
+        }
+        .Right => {
+            seg(mut c, u, 6.2, 4.0, 10.2, 8.0, st)
+            seg(mut c, u, 10.2, 8.0, 6.2, 12.0, st)
+        }
+        .Up => {
+            seg(mut c, u, 4.0, 9.8, 8.0, 5.8, st)
+            seg(mut c, u, 8.0, 5.8, 12.0, 9.8, st)
+        }
+        .Down => {
+            seg(mut c, u, 4.0, 6.2, 8.0, 10.2, st)
+            seg(mut c, u, 8.0, 10.2, 12.0, 6.2, st)
+        }
+        .Close => {
+            seg(mut c, u, 4.5, 4.5, 11.5, 11.5, st)
+            seg(mut c, u, 11.5, 4.5, 4.5, 11.5, st)
+        }
+        .Picture => {
+            seg(mut c, u, 2.0, 3.0, 14.0, 3.0, st)
+            seg(mut c, u, 14.0, 3.0, 14.0, 13.0, st)
+            seg(mut c, u, 14.0, 13.0, 2.0, 13.0, st)
+            seg(mut c, u, 2.0, 13.0, 2.0, 3.0, st)
+            seg(mut c, u, 2.4, 11.6, 6.2, 7.6, st)
+            seg(mut c, u, 6.2, 7.6, 11.2, 12.6, st)
+            curve(mut c, u, 10.6, 6.2, 1.1, 0.0, TAU, st)
+        }
+        .Page => {
+            seg(mut c, u, 3.5, 2.0, 9.5, 2.0, st)
+            seg(mut c, u, 9.5, 2.0, 12.5, 5.0, st)
+            seg(mut c, u, 12.5, 5.0, 12.5, 14.0, st)
+            seg(mut c, u, 12.5, 14.0, 3.5, 14.0, st)
+            seg(mut c, u, 3.5, 14.0, 3.5, 2.0, st)
+            seg(mut c, u, 6.0, 8.0, 10.0, 8.0, st)
+            seg(mut c, u, 6.0, 11.0, 10.0, 11.0, st)
+        }
+        .Sheet => {
+            seg(mut c, u, 2.5, 2.5, 13.5, 2.5, st)
+            seg(mut c, u, 13.5, 2.5, 13.5, 13.5, st)
+            seg(mut c, u, 13.5, 13.5, 2.5, 13.5, st)
+            seg(mut c, u, 2.5, 13.5, 2.5, 2.5, st)
+            seg(mut c, u, 2.5, 6.2, 13.5, 6.2, st)
+            seg(mut c, u, 2.5, 9.9, 13.5, 9.9, st)
+            seg(mut c, u, 6.8, 2.5, 6.8, 13.5, st)
+        }
+        .Person => {
+            curve(mut c, u, 8.0, 5.0, 2.7, 0.0, TAU, st)
+            curve(mut c, u, 8.0, 14.0, 4.8, TAU * 0.5, TAU, st)
+            seg(mut c, u, 3.2, 14.0, 12.8, 14.0, st)
+        }
+        .Palette => {
+            curve(mut c, u, 8.0, 8.0, 6.0, 0.0, TAU, st)
+            curve(mut c, u, 5.2, 7.0, 0.5, 0.0, TAU, st)
+            curve(mut c, u, 8.0, 5.0, 0.5, 0.0, TAU, st)
+            curve(mut c, u, 10.8, 7.0, 0.5, 0.0, TAU, st)
+            curve(mut c, u, 8.6, 10.9, 1.5, 0.0, TAU, st)
+        }
+        .Gauge => {
+            curve(mut c, u, 8.0, 8.6, 5.8, TAU * 0.375, TAU * 1.125, st)
+            seg(mut c, u, 8.0, 8.6, 10.6, 5.4, st)
+        }
+        .Keys => {
+            seg(mut c, u, 2.0, 4.0, 14.0, 4.0, st)
+            seg(mut c, u, 14.0, 4.0, 14.0, 12.0, st)
+            seg(mut c, u, 14.0, 12.0, 2.0, 12.0, st)
+            seg(mut c, u, 2.0, 12.0, 2.0, 4.0, st)
+            seg(mut c, u, 4.8, 6.8, 5.0, 6.8, st)
+            seg(mut c, u, 7.9, 6.8, 8.1, 6.8, st)
+            seg(mut c, u, 11.0, 6.8, 11.2, 6.8, st)
+            seg(mut c, u, 5.5, 9.4, 10.5, 9.4, st)
+        }
+    }
+}
+
+priv fn icon(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| { paint_glyph(mut c, g, size, ink) })
+}
+
+priv fn icon_button(mut v: ui.View<Msg>, key: str, g: Glyph, base: ui.Color, p: Palette, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(base), hover_bg: .Some(p.active), pressed_bg: .Some(p.active), radius: 8.0 })
+    v.row(key, ui.Box {
+        w: ui.Sizing.Fixed { pt: 30.0 }
+        h: ui.Sizing.Fixed { pt: 30.0 }
+        align: .Center
+        justify: .Center
+        style: st
+    }) { mut v =>
+        icon(mut v, "ic", g, 16.0, p.muted)
+    }
+    v.on_click(move msg)
+}
+
+priv fn text_button(mut v: ui.View<Msg>, key: str, label: str, base: ui.Color, p: Palette, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(base)
+        hover_bg: .Some(p.active)
+        pressed_bg: .Some(p.active)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let txt_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    v.row(key, ui.Box { w: .Hug, h: ui.Sizing.Fixed { pt: 30.0 }, align: .Center, style: st }) { mut v =>
+        v.text_box("lbl", label, .Hug, .Hug, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+priv fn nav_row(mut v: ui.View<Msg>, key: str, g: Glyph, label: str, active: bool, p: Palette, move msg: Msg) {
+    let st = if active {
+        v.style(ui.Style {
+            bg: .Some(p.active)
+            hover_bg: .Some(p.active)
+            pressed_bg: .Some(p.active)
+            radius: 10.0
+            pad: ui.Insets.xy(10.0, 0.0)
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.sidebar)
+            hover_bg: .Some(p.hover)
+            pressed_bg: .Some(p.active)
+            radius: 10.0
+            pad: ui.Insets.xy(10.0, 0.0)
+        })
+    }
+    let ink = if active { p.text } else { p.muted }
+    let txt_st = v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+    v.row(key, ui.Box {
+        w: .Fill
+        h: ui.Sizing.Fixed { pt: NAV_ROW_H }
+        align: .Center
+        gap: 10.0
+        style: st
+    }) { mut v =>
+        icon(mut v, "ic", g, 16.0, ink)
+        v.text_box("lbl", label, .Fill, .Hug, txt_st)
+    }
+    v.on_click(move msg)
+}

@@ -1,0 +1,21 @@
+/// Tests de los ajustes guardados.
+namespace sessions.prefs_tests
+
+test "los ajustes se guardan y se leen iguales" {
+    let p = sessions.prefs.Prefs { theme: "negro", accent: "rosa", effort: "max", thoughts: true }
+    let q = sessions.prefs.parse(sessions.prefs.to_json(p))
+    assert q.theme == "negro"
+    assert q.accent == "rosa"
+    assert q.effort == "max"
+    assert q.thoughts
+}
+
+test "sin archivo, con datos dañados o valores desconocidos se usan los de fábrica" {
+    for text in ["", "{roto", "{\"tema\":\"fucsia\",\"razonamiento\":\"medium\"}"] {
+        let p = sessions.prefs.parse(text)
+        assert p.theme == "oscuro"
+        assert p.accent == "morado"
+        assert p.effort == "high"
+        assert !p.thoughts
+    }
+}

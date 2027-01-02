@@ -1,0 +1,82 @@
+/// Fondo difuminado de la ventana modal: reduce una captura y le aplica tres promedios seguidos.
+namespace sessions.backdrop
+
+/// Cada punto del fondo resume un cuadro de `SHRINK` por `SHRINK` píxeles de la captura.
+pub const SHRINK: u64 = 4
+// Alcanza con mirar uno de cada dos píxeles: lo que se pierde lo borra el difuminado.
+const SKIP: u64 = 2
+const REACH: u64 = 3
+const PASSES: u64 = 3
+
+/// Imagen RGBA de 8 bits por canal, opaca.
+pub struct Picture {
+    rgba: Vec<u8>
+    w: u64
+    h: u64
+}
+
+/// Difumina una captura BGRA de `w` por `h`. Devuelve una imagen vacía si los datos no alcanzan.
+pub fn blur(bgra: [u8], w: u64, h: u64) -> Picture {
+    let sw = w / SHRINK
+    let sh = h / SHRINK
+    if sw == 0u64 || sh == 0u64 || bgra.len < w * h * 4u64 {
+        return Picture { rgba: Vec.new<u8>(), w: 0u64, h: 0u64 }
+    }
+    let px = shrink(bgra, w, sw, sh)
+    for _ in 0u64..PASSES {
+        px = smooth(px, sw, sh, 4u64, sw * 4u64)
+        px = smooth(px, sh, sw, sw * 4u64, 4u64)
+    }
+    Picture { rgba: move px, w: sw, h: sh }
+}
+
+/// Promedia cada cuadro y pasa de BGRA a RGBA.
+priv fn shrink(bgra: [u8], w: u64, sw: u64, sh: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(sw * sh * 4u64)
+    for y in 0u64..sh {
+        for x in 0u64..sw {
+            let b = 0u64
+            let g = 0u64
+            let r = 0u64
+            for dy in 0u64..SHRINK / SKIP {
+                for dx in 0u64..SHRINK / SKIP {
+                    let at = ((y * SHRINK + dy * SKIP) * w + x * SHRINK + dx * SKIP) * 4u64
+                    b += bgra[at].to_u64()
+                    g += bgra[at + 1u64].to_u64()
+                    r += bgra[at + 2u64].to_u64()
+                }
+            }
+            let n = (SHRINK / SKIP) * (SHRINK / SKIP)
+            out.push((r / n).to_u8())
+            out.push((g / n).to_u8())
+            out.push((b / n).to_u8())
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+/// Promedio móvil a lo largo de `lines` líneas de `len` puntos; los bordes repiten su último punto.
+priv fn smooth(px: Vec<u8>, len: u64, lines: u64, step: u64, next_line: u64) -> Vec<u8> {
+    let out = px.clone()
+    let size = REACH * 2u64 + 1u64
+    for line in 0u64..lines {
+        for c in 0u64..3u64 {
+            let base = line * next_line + c
+            let sum = px[base].to_u64() * (REACH + 1u64)
+            for i in 1u64..REACH + 1u64 {
+                sum += px[base + min(i, len - 1u64) * step].to_u64()
+            }
+            for i in 0u64..len {
+                out[base + i * step] = ((sum + size / 2u64) / size).to_u8()
+                sum += px[base + min(i + REACH + 1u64, len - 1u64) * step].to_u64()
+                sum -= px[base + (if i > REACH { i - REACH } else { 0u64 }) * step].to_u64()
+            }
+        }
+    }
+    out
+}
+
+priv fn min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}

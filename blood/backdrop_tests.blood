@@ -1,0 +1,37 @@
+/// Tests del fondo difuminado.
+namespace sessions.backdrop_tests
+
+priv fn split(w: u64, h: u64) -> Vec<u8> {
+    let px = Vec.new<u8>()
+    for _ in 0u64..h {
+        for x in 0u64..w {
+            px.push(if x < w / 2u64 { 200u8 } else { 0u8 })
+            px.push(50u8)
+            px.push(10u8)
+            px.push(255u8)
+        }
+    }
+    px
+}
+
+test "el fondo se achica, pasa a RGBA y suaviza los bordes" {
+    let px = split(160u64, 80u64)
+    let p = sessions.backdrop.blur(px[0u64..px.len()], 160u64, 80u64)
+    assert p.w == 40u64
+    assert p.h == 20u64
+    assert p.rgba.len() == 3200u64
+    // Lejos del borde conserva el color; en el borde queda un tono intermedio.
+    assert p.rgba[0u64] == 10u8
+    assert p.rgba[1u64] == 50u8
+    assert p.rgba[2u64] == 200u8
+    assert p.rgba[3u64] == 255u8
+    assert p.rgba[39u64 * 4u64 + 2u64] == 0u8
+    let edge = p.rgba[20u64 * 4u64 + 2u64]
+    assert edge > 40u8 && edge < 160u8
+}
+
+test "una captura vacía o incompleta no produce fondo" {
+    let px = split(8u64, 8u64)
+    assert sessions.backdrop.blur(px[0u64..px.len()], 80u64, 80u64).rgba.is_empty()
+    assert sessions.backdrop.blur(px[0u64..px.len()], 2u64, 2u64).rgba.is_empty()
+}

@@ -1,0 +1,78 @@
+/// Ajustes del usuario: se guardan en `~/.local/share/sesiones-pi/ajustes.json`.
+namespace sessions.prefs
+
+pub struct Prefs {
+    /// `oscuro`, `negro` o `claro`.
+    pub theme: str = "oscuro"
+    /// `morado`, `azul`, `verde`, `naranja` o `rosa`.
+    pub accent: str = "morado"
+    /// Nivel de razonamiento de Pi: `low`, `high` o `max`. DeepSeek no tiene otros: `medium` es `high`.
+    pub effort: str = "high"
+    /// Muestra el razonamiento desplegado desde el comienzo.
+    pub thoughts: bool = false
+}
+
+pub fn themes() -> Vec<(str, str)> {
+    pairs([("oscuro", "Oscuro"), ("negro", "Negro"), ("claro", "Claro")])
+}
+
+pub fn efforts() -> Vec<(str, str)> {
+    pairs([("low", "Bajo"), ("high", "Alto"), ("max", "Máximo")])
+}
+
+pub fn accents() -> Vec<(str, str)> {
+    pairs([("morado", "Morado"), ("azul", "Azul"), ("verde", "Verde"), ("naranja", "Naranja"), ("rosa", "Rosa")])
+}
+
+priv fn pairs(list: [(str, str)]) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    for (id, name) in list {
+        out.push((id.clone(), name.clone()))
+    }
+    out
+}
+
+/// El valor leído si es uno de los conocidos; si no, el que ya estaba.
+priv fn known(list: Vec<(str, str)>, value: str, current: str) -> str {
+    for (id, _) in list {
+        if id == value {
+            return id.clone()
+        }
+    }
+    current.clone()
+}
+
+priv fn read(mut p: Prefs, text: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    p.theme = known(themes(), c.str_or("tema", "")?, p.theme)
+    p.accent = known(accents(), c.str_or("acento", "")?, p.accent)
+    p.effort = known(efforts(), c.str_or("razonamiento", "")?, p.effort)
+    p.thoughts = c.str_or("ver_razonamiento", "no")? == "si"
+}
+
+/// Un archivo ausente o dañado deja los valores por defecto.
+pub fn parse(text: str) -> Prefs {
+    let p = Prefs {}
+    if text.len > 0u64 {
+        let ok: bool = try { read(mut p, text)?; true } catch { std.json.Bad { .. } => false }
+        if !ok {
+            return Prefs {}
+        }
+    }
+    p
+}
+
+pub fn to_json(p: Prefs) -> str {
+    let thoughts = if p.thoughts { "si" } else { "no" }
+    "{\"tema\":\"${p.theme}\",\"acento\":\"${p.accent}\",\"razonamiento\":\"${p.effort}\",\"ver_razonamiento\":\"${thoughts}\"}\n"
+}
+
+pub fn effort_note(effort: str) -> str {
+    if effort == "low" {
+        "Más rápido y barato. Para tareas simples."
+    } else if effort == "max" {
+        "Mejora poco y gasta mucho más. Para lo más difícil."
+    } else {
+        "La mejor calidad por lo que cuesta. Recomendado."
+    }
+}
