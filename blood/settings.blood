@@ -1,0 +1,450 @@
+/// Ajustes: la tuerca de la barra lateral y la ventana modal que abre.
+namespace sessions
+
+const SETTINGS_W: f32 = 860.0
+const SETTINGS_H: f32 = 580.0
+/// Por debajo de este ancho el menú queda solo con los iconos.
+const SETTINGS_WIDE: f32 = 620.0
+const MODEL_NAME: str = "DeepSeek V4.1 Flash"
+
+/// Tuerca que gira al pasar el puntero y al abrir el menú.
+priv fn gear_button(s: State, mut v: ui.View<Msg>, p: Palette, angle: f32) {
+    let hovered = s.gear_hover
+    let st = v.style(ui.Style {
+        bg: .Some(if s.settings_open { p.active } else { p.sidebar })
+        hover_bg: .Some(p.active)
+        pressed_bg: .Some(p.active)
+        radius: 9.0
+    })
+    let ink = if hovered || s.settings_open { p.text } else { p.muted }
+    v.row("tuerca", ui.Box {
+        w: ui.Sizing.Fixed { pt: 34.0 }
+        h: ui.Sizing.Fixed { pt: 34.0 }
+        align: .Center
+        justify: .Center
+        style: st
+    }) { mut v =>
+        v.canvas_static("ic", ui.Size { w: 20.0, h: 20.0 }, |mut c| { paint_gear(mut c, 20.0, angle, ink) })
+    }
+    v.on_click(.ToggleSettings)
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        match ev.kind {
+            .Move => if hovered { .Pass } else { .Send(.GearHover { on: true }) }
+            .Leave => .Send(.GearHover { on: false })
+            _ => .Pass
+        }
+    })
+}
+
+priv fn paint_gear(mut c: ui.canvas.Ctx, size: f32, angle: f32, ink: ui.Color) {
+    let m = size * 0.5
+    let u = size / 20.0
+    let center = ui.canvas.Pt.new(m, m)
+    c.arc(center, 2.5 * u, 0.0, TAU, ui.canvas.StrokeStyle { width: 1.5 * u, ink: ink })
+    c.arc(center, 5.9 * u, 0.0, TAU, ui.canvas.StrokeStyle { width: 1.5 * u, ink: ink })
+    for i in 0..8u64 {
+        let (y, x) = std.f32.sin_cos(angle + i.to_f32() * TAU / 8.0)
+        let st = ui.canvas.StrokeStyle { width: 2.6 * u, ink: ink }
+        c.line(ui.canvas.Pt.new(m + x * 6.2 * u, m + y * 6.2 * u), ui.canvas.Pt.new(m + x * 8.6 * u, m + y * 8.6 * u), st)
+    }
+}
+
+/// Ventana modal centrada. Lo que queda detrás se oscurece y no recibe clics: el primero afuera la
+/// cierra.
+priv fn draw_settings(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let seen = v.spring("ajustes_ver", if s.settings_open { 1.0 } else { 0.0 }, ui.motion.SETTLE)
+    if seen <= 0.0 {
+        return
+    }
+    let blurred = !s.backdrop.is_none()
+    // Con el fondo difuminado alcanza un velo más suave.
+    let dim: f32 = if p.light { if blurred { 0.16 } else { 0.36 } } else if blurred { 0.38 } else { 0.56 }
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: s.settings_open, opacity: seen })
+    let size = v.vp()
+    v.stack("ajustes", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        if blurred {
+            v.image("difuso", size, s.backdrop)
+        }
+        let back_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, dim)), pad: ui.Insets.zero() })
+        v.rect("fondo", ui.Box { w: .Fill, h: .Fill, style: back_st })
+        if s.settings_open {
+            v.on_click(.ClosePanels)
+            v.decorative()
+        }
+        // Sube unos puntos mientras aparece.
+        let frame_st = v.style(ui.Style { pad: ui.Insets { left: 12.0, top: 32.0 * (1.0 - seen), right: 12.0, bottom: 0.0 } })
+        v.col("marco", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: frame_st }) { mut v =>
+            draw_settings_panel(s, mut v, p)
+        }
+    }
+}
+
+/// Una sección del menú. `first` abre un grupo nuevo, separado por una línea.
+priv struct Section {
+    id: str
+    name: str
+    icon: Glyph
+    first: bool
+}
+
+/// Un ajuste: `key` decide qué control lleva a la derecha.
+priv struct Setting {
+    key: str
+    label: str
+    note: str
+}
+
+priv fn sections() -> Vec<Section> {
+    let out = Vec.new<Section>()
+    out.push(Section { id: "pi", name: "Pi", icon: .Spark, first: false })
+    out.push(Section { id: "permisos", name: "Permisos", icon: .Shield, first: false })
+    out.push(Section { id: "apariencia", name: "Apariencia", icon: .Palette, first: false })
+    out.push(Section { id: "perfil", name: "Perfil", icon: .Person, first: true })
+    out.push(Section { id: "uso", name: "Uso", icon: .Gauge, first: false })
+    out.push(Section { id: "atajos", name: "Atajos", icon: .Keys, first: true })
+    out
+}
+
+priv fn settings_of(s: State, section: str) -> Vec<Setting> {
+    let out = Vec.new<Setting>()
+    if section == "pi" {
+        out.push(Setting { key: "modelo", label: "Modelo", note: "El que usa cada chat nuevo. Se cambia en pi/perfil.json." })
+        out.push(Setting { key: "razonamiento", label: "Razonamiento", note: sessions.prefs.effort_note(s.prefs.effort) })
+        out.push(Setting { key: "ver", label: "Mostrar el razonamiento", note: "Deja abierto lo que piensa Pi en cada respuesta." })
+    } else if section == "permisos" {
+        for m in modes() {
+            out.push(Setting { key: m.id.clone(), label: m.name.clone(), note: m.about.clone() })
+        }
+    } else if section == "apariencia" {
+        out.push(Setting { key: "tema", label: "Tema", note: "" })
+        out.push(Setting { key: "acento", label: "Color", note: "" })
+    } else if section == "perfil" {
+        out.push(Setting { key: "foto", label: "Foto de perfil", note: "" })
+        out.push(Setting { key: "nombre", label: "Nombre", note: "" })
+        out.push(Setting { key: "carpeta", label: "Carpeta personal", note: "Donde trabaja Pi si no elegís un workspace." })
+    } else if section == "uso" {
+        out.push(Setting { key: "hoy", label: "Tokens de hoy", note: "" })
+        out.push(Setting { key: "mes", label: "Tokens de este mes", note: "" })
+        out.push(Setting { key: "total", label: "Tokens en total", note: "Incluye subagentes y contexto en caché." })
+        out.push(Setting { key: "actualizar", label: "Actualización", note: "Cada 5 segundos y apenas Pi termina de responder." })
+    } else {
+        out.push(Setting { key: "enviar", label: "Enviar el mensaje", note: "" })
+        out.push(Setting { key: "cerrar", label: "Cerrar un panel o detener a Pi", note: "" })
+        out.push(Setting { key: "volver", label: "Volver al inicio", note: "" })
+        out.push(Setting { key: "pensado", label: "Abrir o plegar el razonamiento", note: "" })
+        out.push(Setting { key: "recargar", label: "Actualizar ahora", note: "" })
+    }
+    out
+}
+
+/// Lo que coincide con la búsqueda; el nombre de la sección la trae entera.
+priv fn settings_found(s: State, section: Section) -> Vec<Setting> {
+    let query = sessions.model.fold(s.settings_query.value.trim())
+    let all = settings_of(s, section.id)
+    if query.len == 0u64 || sessions.model.fold(section.name).contains(query) {
+        return all
+    }
+    let out = Vec.new<Setting>()
+    for row in all {
+        if sessions.model.fold("${row.label} ${row.note}").contains(query) {
+            out.push(Setting { key: row.key.clone(), label: row.label.clone(), note: row.note.clone() })
+        }
+    }
+    out
+}
+
+pub fn settings_search_id() -> ui.Id {
+    ui.key("root").child("ajustes").child("marco").child("panel").child("cuerpo").child("menu").child("buscar").child("q")
+}
+
+priv fn settings_changed(move change: ui.FieldChange) -> Msg {
+    Msg.SettingsQuery { change: move change }
+}
+
+/// Relleno tenue del color del texto, que deja ver el vidrio de atrás.
+priv fn tint(p: Palette, alpha: f32) -> ui.Color {
+    // La mezcla se hace en luz lineal: sobre oscuro, el mismo valor se ve mucho más claro.
+    p.text.with_alpha(if p.light { alpha } else { alpha * 0.28 })
+}
+
+priv fn draw_settings_panel(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let size = ui.Size { w: v.width(), h: v.height() }
+    let w = if size.w - 48.0 < SETTINGS_W { size.w - 48.0 } else { SETTINGS_W }
+    let h = if size.h - 48.0 < SETTINGS_H { size.h - 48.0 } else { SETTINGS_H }
+    // Sin la captura difuminada el vidrio dejaría leer lo de atrás: queda opaco.
+    let glass = if s.backdrop.is_none() { p.surface } else { p.surface.with_alpha(if p.light { 0.62 } else { 0.5 }) }
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        bg: .Some(glass)
+        border: .Some(tint(p, 0.14))
+        border_w: 1.0
+        radius: 16.0
+        clip_children: true
+    })
+    let head_st = v.style(ui.Style { pad: ui.Insets { left: 18.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+    let title_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(15.0, ui.FACE_MEDIUM) })
+    let list_st = v.style(ui.Style { pad: ui.Insets { left: 20.0, top: 16.0, right: 20.0, bottom: 20.0 } })
+    let none_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+    v.col("panel", ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, gap: 0.0, style: panel_st }) { mut v =>
+        v.describe_dialog()
+        v.key(.Escape, ui.Mods {}, Msg.ClosePanels)
+        v.row("cabeza", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 44.0 }, align: .Center, style: head_st }) { mut v =>
+            v.text_box("titulo", "Ajustes", .Fill, .Hug, title_st)
+            icon_button(mut v, "cerrar", Glyph.Close, ui.Color.clear(), p, Msg.ClosePanels)
+        }
+        settings_line(mut v, "l_cabeza", p)
+        v.row("cuerpo", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            draw_settings_menu(s, mut v, p, w >= SETTINGS_WIDE)
+            let side_st = v.style(ui.Style { bg: .Some(tint(p, 0.10)) })
+            v.rect("l_menu", ui.Box { w: ui.Sizing.Fixed { pt: 1.0 }, h: .Fill, style: side_st })
+            v.scroll("contenido", ui.Box { w: .Fill, h: .Fill, gap: 24.0, style: list_st }) { mut v =>
+                let searching = s.settings_query.value.trim().len > 0u64
+                let shown = 0u64
+                for section in sections() {
+                    if !searching && section.id != s.settings_tab {
+                        continue
+                    }
+                    let rows = settings_found(s, section)
+                    if rows.len() > 0u64 {
+                        shown += 1u64
+                        draw_section(s, mut v, p, section, rows)
+                    }
+                }
+                if shown == 0u64 {
+                    v.text_box("nada", "Ningún ajuste coincide con la búsqueda.", .Fill, .Hug, none_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_menu(s: State, mut v: ui.View<Msg>, p: Palette, wide: bool) {
+    let menu_st = v.style(ui.Style { pad: ui.Insets.xy(if wide { 14.0 } else { 9.0 }, 14.0) })
+    let search_st = v.style(ui.Style {
+        bg: .Some(tint(p, 0.06))
+        radius: 9.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        focus_for: settings_search_id()
+    })
+    let clear = ui.Color.clear()
+    let query_st = v.style(ui.Style {
+        bg: .Some(clear)
+        hover_bg: .Some(clear)
+        pressed_bg: .Some(clear)
+        color: .Some(if s.settings_query.value.len == 0u64 { p.muted } else { p.text })
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+    })
+    v.col("menu", ui.Box { w: ui.Sizing.Fixed { pt: if wide { 212.0 } else { 56.0 } }, h: .Fill, gap: 3.0, style: menu_st }) { mut v =>
+        if wide {
+            v.row("buscar", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 34.0 }, align: .Center, gap: 6.0, style: search_st }) { mut v =>
+                icon(mut v, "ic", Glyph.Search, 15.0, p.muted)
+                v.text_field("q", "Buscar", s.settings_query,
+                    ui.FieldSpec { h: ui.Sizing.Fixed { pt: 28.0 }, style: query_st }, settings_changed)
+            }
+            v.spacer("aire", .Fill, ui.Sizing.Fixed { pt: 6.0 })
+        }
+        let searching = s.settings_query.value.trim().len > 0u64
+        for section in sections() {
+            if section.first {
+                let gap_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 9.0) })
+                v.col("g_${section.id}", ui.Box { w: .Fill, h: .Hug, style: gap_st }) { mut v =>
+                    settings_line(mut v, "l", p)
+                }
+            }
+            let on = !searching && section.id == s.settings_tab
+            let item_st = v.style(ui.Style {
+                bg: .Some(tint(p, if on { 0.14 } else { 0.0 }))
+                hover_bg: .Some(tint(p, if on { 0.14 } else { 0.07 }))
+                pressed_bg: .Some(tint(p, 0.14))
+                radius: 9.0
+                pad: ui.Insets.xy(10.0, 0.0)
+            })
+            let name_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+            v.row(section.id.clone(), ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 34.0 }, align: .Center, gap: 12.0, style: item_st }) { mut v =>
+                v.on_click(.SettingsTab { tab: section.id.clone() })
+                icon(mut v, "ic", section.icon, 17.0, if on { p.text } else { p.muted })
+                if wide {
+                    v.text_box("lbl", section.name, .Fill, .Hug, name_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_section(s: State, mut v: ui.View<Msg>, p: Palette, section: Section, rows: Vec<Setting>) {
+    let title_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(15.0, ui.FACE_MEDIUM) })
+    let about_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    v.col(section.id.clone(), ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.text_box("titulo", section.name, .Fill, .Hug, title_st)
+        v.spacer("aire", .Fill, ui.Sizing.Fixed { pt: 4.0 })
+        if section.id == "permisos" {
+            v.text_box("sobre", "Vale para el chat abierto y los nuevos, hasta cerrar la app.", .Fill, .Hug, about_st)
+        }
+        for i in 0..rows.len() {
+            if i > 0u64 {
+                settings_line(mut v, "l_${rows[i].key}", p)
+            }
+            draw_setting(s, mut v, p, rows[i])
+        }
+    }
+}
+
+priv fn draw_setting(s: State, mut v: ui.View<Msg>, p: Palette, row: Setting) {
+    let row_st = v.style(ui.Style { pad: ui.Insets.xy(0.0, 12.0) })
+    let label_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    let note_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    v.row(row.key.clone(), ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 16.0, style: row_st }) { mut v =>
+        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+            v.text_box("lbl", row.label, .Fill, .Hug, label_st)
+            if row.note.len > 0u64 {
+                v.text_box("nota", row.note, .Fill, .Hug, note_st)
+            }
+        }
+        setting_control(s, mut v, p, row.key)
+    }
+}
+
+priv fn setting_control(s: State, mut v: ui.View<Msg>, p: Palette, key: str) {
+    if key == "modelo" {
+        setting_value(mut v, MODEL_NAME, p)
+    } else if key == "razonamiento" {
+        segmented(mut v, p) { mut v =>
+            for (id, name) in sessions.prefs.efforts() {
+                choice(mut v, id, name, s.prefs.effort == id, p, Msg.SetEffort { effort: id.clone() })
+            }
+        }
+    } else if key == "ver" {
+        switch(mut v, s.prefs.thoughts, p, Msg.SetThoughts { on: !s.prefs.thoughts })
+    } else if key == "tema" {
+        segmented(mut v, p) { mut v =>
+            for (id, name) in sessions.prefs.themes() {
+                choice(mut v, id, name, s.prefs.theme == id, p, Msg.SetTheme { theme: id.clone() })
+            }
+        }
+    } else if key == "acento" {
+        v.row("colores", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+            for (id, _) in sessions.prefs.accents() {
+                swatch(mut v, id, s.prefs.accent == id, p)
+            }
+        }
+    } else if key == "foto" {
+        draw_avatar(s, mut v, p)
+    } else if key == "nombre" {
+        setting_value(mut v, USER_NAME, p)
+    } else if key == "carpeta" {
+        setting_value(mut v, s.home, p)
+    } else if key == "hoy" || key == "mes" || key == "total" {
+        setting_value(mut v, settings_usage(s, key), p)
+    } else if key == "actualizar" {
+        setting_value(mut v, "Automática", p)
+    } else if key == "enviar" {
+        setting_value(mut v, "Enter", p)
+    } else if key == "cerrar" {
+        setting_value(mut v, "Esc", p)
+    } else if key == "volver" {
+        setting_value(mut v, "Retroceso", p)
+    } else if key == "pensado" {
+        setting_value(mut v, "T", p)
+    } else if key == "recargar" {
+        setting_value(mut v, "R", p)
+    } else {
+        radio(mut v, s.mode == key, p, Msg.SetMode { mode: key.clone() })
+    }
+}
+
+priv fn settings_usage(s: State, key: str) -> str {
+    if !s.usage.ready {
+        return if s.usage_failed { "No se pudo contar" } else { "Contando" }
+    }
+    let today = std.time.civil_from_days(s.usage.today)
+    let (from, to) = sessions.usage.month_span(today.year, today.month)
+    let tokens = if key == "hoy" {
+        sessions.usage.on_day(s.usage, s.usage.today)
+    } else if key == "mes" {
+        sessions.usage.between(s.usage, from, to)
+    } else {
+        sessions.usage.total(s.usage)
+    }
+    sessions.model.format_count(tokens)
+}
+
+priv fn setting_value(mut v: ui.View<Msg>, text: str, p: Palette) {
+    let st = v.style(ui.Style { bg: .Some(tint(p, 0.06)), radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
+    let txt_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+    v.row("valor", ui.Box { w: .Hug, h: ui.Sizing.Fixed { pt: 30.0 }, align: .Center, style: st }) { mut v =>
+        v.text_box("txt", text, .Hug, .Hug, txt_st)
+    }
+}
+
+priv fn settings_line(mut v: ui.View<Msg>, key: str, p: Palette) {
+    let st = v.style(ui.Style { bg: .Some(tint(p, 0.10)) })
+    v.rect(key, ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 1.0 }, style: st })
+}
+
+/// Grupo de opciones donde siempre hay una elegida.
+priv fn segmented(mut v: ui.View<Msg>, p: Palette, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(tint(p, 0.06)), radius: 9.0, pad: ui.Insets.all(3.0) })
+    v.row("opciones", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+priv fn choice(mut v: ui.View<Msg>, key: str, label: str, on: bool, p: Palette, move msg: Msg) {
+    let fill = tint(p, if on { 0.16 } else { 0.0 })
+    let st = v.style(ui.Style {
+        bg: .Some(fill)
+        hover_bg: .Some(tint(p, if on { 0.16 } else { 0.07 }))
+        pressed_bg: .Some(tint(p, 0.16))
+        radius: 7.0
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    let txt_st = v.style(ui.Style { color: .Some(if on { p.text } else { p.muted }), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    v.row(key, ui.Box { w: .Hug, h: ui.Sizing.Fixed { pt: 26.0 }, align: .Center, style: st }) { mut v =>
+        v.text_box("lbl", label, .Hug, .Hug, txt_st)
+    }
+    v.on_click(move msg)
+}
+
+priv fn radio(mut v: ui.View<Msg>, on: bool, p: Palette, move msg: Msg) {
+    let ring_st = v.style(ui.Style {
+        border: .Some(if on { p.accent } else { tint(p, 0.35) })
+        hover_border: .Some(if on { p.accent } else { p.text })
+        border_w: 1.5
+        corners: .Circle
+    })
+    let dot_st = v.style(ui.Style { bg: .Some(if on { p.accent } else { ui.Color.clear() }), corners: .Circle })
+    v.row("elegir", ui.Box { w: ui.Sizing.Fixed { pt: 22.0 }, h: ui.Sizing.Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: ring_st }) { mut v =>
+        v.rect("punto", ui.Box { w: ui.Sizing.Fixed { pt: 11.0 }, h: ui.Sizing.Fixed { pt: 11.0 }, style: dot_st })
+    }
+    v.on_click(move msg)
+}
+
+/// Color de acento; el elegido lleva un aro.
+priv fn swatch(mut v: ui.View<Msg>, id: str, on: bool, p: Palette) {
+    let (ink, _) = accent_inks(id)
+    let ring_st = v.style(ui.Style {
+        border: .Some(if on { p.text } else { ui.Color.clear() })
+        hover_border: .Some(if on { p.text } else { p.muted })
+        border_w: 1.5
+        corners: .Circle
+    })
+    let dot_st = v.style(ui.Style { bg: .Some(ink), corners: .Circle })
+    v.row(id, ui.Box { w: ui.Sizing.Fixed { pt: 28.0 }, h: ui.Sizing.Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: ring_st }) { mut v =>
+        v.rect("color", ui.Box { w: ui.Sizing.Fixed { pt: 18.0 }, h: ui.Sizing.Fixed { pt: 18.0 }, style: dot_st })
+    }
+    v.on_click(.SetAccent { accent: id.clone() })
+}
+
+priv fn switch(mut v: ui.View<Msg>, on: bool, p: Palette, move msg: Msg) {
+    // Mismo ritmo al prender y al apagar; los de la librería apagan más rápido.
+    let pace = ui.motion.Spring { duration: 0.3, bounce: 0.0 }
+    let at = v.spring("perilla", if on { 1.0 } else { 0.0 }, ui.motion.Token { enter: pace, exit: pace })
+    let track = ui.Color.mix_srgb(if p.light { p.field_line } else { rgb(0x4a4a4au32) }, p.accent, at)
+    let track_st = v.style(ui.Style { bg: .Some(track), hover_bg: .Some(track), pressed_bg: .Some(track), corners: .Capsule })
+    let knob_st = v.style(ui.Style { bg: .Some(p.white), corners: .Circle })
+    v.row("interruptor", ui.Box { w: ui.Sizing.Fixed { pt: 38.0 }, h: ui.Sizing.Fixed { pt: 22.0 }, align: .Center, gap: 0.0, style: track_st }) { mut v =>
+        v.spacer("antes", ui.Sizing.Fixed { pt: 3.0 + 16.0 * at }, ui.Sizing.Fixed { pt: 1.0 })
+        v.rect("bola", ui.Box { w: ui.Sizing.Fixed { pt: 16.0 }, h: ui.Sizing.Fixed { pt: 16.0 }, style: knob_st })
+    }
+    v.on_click(move msg)
+}

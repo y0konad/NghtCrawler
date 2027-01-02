@@ -1,0 +1,260 @@
+/// Barra lateral: inicio, workspaces con sus charlas y usuario.
+namespace sessions
+
+const SIDEBAR_W: f32 = 280.0
+/// Ancho plegada: queda una columna de iconos.
+const RAIL_W: f32 = 56.0
+const USER_NAME: str = "y0konad"
+const USER_INITIAL: str = "Y"
+const AVATAR: f32 = 32.0
+/// Charlas que se ven al desplegar un workspace, antes de "Ver más".
+const ROWS_SHORT: u64 = 8u64
+
+/// Barra completa o plegada en iconos. Al cambiar, el ancho se mueve de a poco y una se desvanece
+/// sobre la otra.
+priv fn draw_sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let open = v.spring("barra_ver", if s.sidebar_open { 1.0 } else { 0.0 }, ui.motion.REFLOW)
+    let turned = if s.settings_open { 2.0 } else if s.gear_hover { 1.0 } else { 0.0 }
+    let angle = v.spring("tuerca_giro", turned, ui.motion.REFLOW) * TAU / 8.0
+    let box_st = v.style(ui.Style { bg: .Some(p.sidebar), clip_children: true })
+    v.stack("barra", ui.Box { w: ui.Sizing.Fixed { pt: RAIL_W + (SIDEBAR_W - RAIL_W) * open }, h: .Fill, style: box_st }) { mut v =>
+        if open < 1.0 {
+            draw_rail(s, mut v, p, 1.0 - open, angle)
+        }
+        if open > 0.0 {
+            draw_sidebar_full(s, mut v, p, open, angle)
+        }
+    }
+}
+
+priv fn draw_avatar(s: State, mut v: ui.View<Msg>, p: Palette) {
+    let avatar_st = v.style(ui.Style { bg: .Some(p.active), corners: .Circle, clip_children: true })
+    let avatar_txt_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    v.row("avatar", ui.Box {
+        w: ui.Sizing.Fixed { pt: AVATAR }
+        h: ui.Sizing.Fixed { pt: AVATAR }
+        align: .Center
+        justify: .Center
+        style: avatar_st
+    }) { mut v =>
+        // Sin la imagen queda la inicial.
+        if s.avatar.is_none() {
+            v.text_box("ini", USER_INITIAL, .Hug, .Hug, avatar_txt_st)
+        } else {
+            v.image("foto", ui.Size { w: AVATAR, h: AVATAR }, s.avatar)
+        }
+    }
+}
+
+/// El borde de color marca solo el workspace que el usuario eligió para el próximo chat.
+pub fn highlighted(s: State, key: str) -> bool {
+    at_home(s) && s.workspace_marked && s.workspace == Option.Some(key.clone())
+}
+
+/// Columna de iconos: los mismos accesos, sin textos.
+priv fn draw_rail(s: State, mut v: ui.View<Msg>, p: Palette, opacity: f32, angle: f32) {
+    let rail_st = v.style(ui.Style { pad: ui.Insets.all(10.0), opacity: opacity, clip_children: true })
+    let letter_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center) })
+    v.col("plegada", ui.Box { w: ui.Sizing.Fixed { pt: RAIL_W }, h: .Fill, gap: 4.0, align: .Center, style: rail_st }) { mut v =>
+        v.row("cabeza", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 36.0 }, align: .Center, justify: .Center }) { mut v =>
+            icon_button(mut v, "panel", Glyph.Panel, p.sidebar, p, Msg.ToggleSidebar)
+        }
+        icon_button(mut v, "inicio", Glyph.Home, if at_home(s) && s.workspace is .None { p.active } else { p.sidebar }, p, Msg.Home)
+        icon_button(mut v, "nuevo", Glyph.Plus, p.sidebar, p, Msg.NewWorkspace)
+        v.scroll("workspaces", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            for i in 0..s.workspaces.len() {
+                let ws = s.workspaces[i]
+                let chosen = highlighted(s, ws.key)
+                let st = v.style(ui.Style {
+                    bg: .Some(p.active)
+                    hover_bg: .Some(p.field_line)
+                    pressed_bg: .Some(p.field_line)
+                    border: .Some(if chosen { p.accent } else { p.line })
+                    border_w: 1.0
+                    radius: 9.0
+                })
+                v.row_ix(i, ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+                    v.on_click(.Reveal { key: ws.key.clone() })
+                    v.text_box("letra", sessions.model.initial(ws.name), .Fill, .Hug, letter_st)
+                }
+            }
+        }
+        gear_button(s, mut v, p, angle)
+        draw_avatar(s, mut v, p)
+        v.spacer("fin", .Fill, ui.Sizing.Fixed { pt: 4.0 })
+    }
+}
+
+priv fn draw_sidebar_full(s: State, mut v: ui.View<Msg>, p: Palette, opacity: f32, angle: f32) {
+    let sidebar_st = v.style(ui.Style { pad: ui.Insets.all(10.0), opacity: opacity, clip_children: true })
+    let brand_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(15.5, ui.FACE_BOLD) })
+    let brand_row_st = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+    let head_row_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+    let caption_row_st = v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 } })
+    let caption_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(11.5, ui.FACE_MEDIUM) })
+    let empty_st = v.style(ui.Style { color: .Some(p.faint), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    let user_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    let local_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+
+    v.col("sidebar", ui.Box {
+        w: ui.Sizing.Fixed { pt: SIDEBAR_W }
+        h: .Fill
+        gap: 4.0
+        style: sidebar_st
+    }) { mut v =>
+        v.row("brand", ui.Box {
+            w: .Fill
+            h: ui.Sizing.Fixed { pt: 36.0 }
+            align: .Center
+            gap: 2.0
+            style: brand_row_st
+        }) { mut v =>
+            v.text_box("brand_txt", "Sesiones Pi", .Fill, .Hug, brand_st)
+            icon_button(mut v, "panel", Glyph.Panel, p.sidebar, p, Msg.ToggleSidebar)
+        }
+        nav_row(mut v, "inicio", Glyph.Home, "Inicio", at_home(s) && s.workspace is .None, p, Msg.Home)
+
+        v.row("ws_head", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 32.0 }, align: .Center, style: caption_row_st }) { mut v =>
+            v.text_box("lbl", "Workspaces", .Fill, .Hug, caption_st)
+            icon_button(mut v, "nuevo", Glyph.Plus, p.sidebar, p, Msg.NewWorkspace)
+        }
+        v.scroll("workspaces", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            if s.workspaces.len() == 0u64 {
+                v.row("none", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 32.0 }, align: .Center, style: head_row_st }) { mut v =>
+                    v.text_box("lbl", "Agregá una carpeta con el +", .Fill, .Hug, empty_st)
+                }
+            }
+            for i in 0..s.workspaces.len() {
+                draw_workspace(s, mut v, p, i)
+            }
+        }
+
+        v.row("footer", ui.Box {
+            w: .Fill
+            h: ui.Sizing.Fixed { pt: 48.0 }
+            align: .Center
+            gap: 10.0
+            style: brand_row_st
+        }) { mut v =>
+            draw_avatar(s, mut v, p)
+            v.col("who", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                v.text_box("user", USER_NAME, .Fill, .Hug, user_st)
+                v.text_box("local", "Harness", .Fill, .Hug, local_st)
+            }
+            gear_button(s, mut v, p, angle)
+        }
+    }
+}
+
+priv fn draw_workspace(s: State, mut v: ui.View<Msg>, p: Palette, i: u64) {
+    let ws = s.workspaces[i]
+    let unfolded = contains(s.expanded, ws.key)
+    let chosen = highlighted(s, ws.key)
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        border: .Some(if chosen { p.accent } else { p.line })
+        border_w: 1.0
+        radius: 10.0
+        clip_children: true
+    })
+    let head_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.active)
+        radius: 9.0
+        pad: ui.Insets { left: 12.0, top: 0.0, right: 4.0, bottom: 0.0 }
+    })
+    let name_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.5, ui.FACE_MEDIUM), clip_children: true })
+    let more_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let more_row_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.active)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+    })
+    let list_st = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 4.0 } })
+    let has_live = s.live.phase != sessions.chat.Phase.Off && s.live.cwd == ws.key
+
+    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 40.0 }, align: .Center, gap: 2.0, style: head_st }) { mut v =>
+            v.on_click(.ToggleWorkspace { key: ws.key.clone() })
+            icon(mut v, "ic", Glyph.Folder, 16.0, p.muted)
+            v.spacer("gap", ui.Sizing.Fixed { pt: 8.0 }, ui.Sizing.Fixed { pt: 1.0 })
+            v.text_box("name", sessions.model.truncate_chars(ws.name, 20u64), .Fill, ui.Sizing.Fixed { pt: 18.0 }, name_st)
+            icon_button(mut v, "nuevo", Glyph.Plus, p.sidebar, p, Msg.NewIn { key: ws.key.clone() })
+            icon_button(mut v, "historial", if unfolded { Glyph.Up } else { Glyph.Clock }, p.sidebar, p, Msg.ToggleWorkspace { key: ws.key.clone() })
+        }
+        if has_live || unfolded {
+            v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: list_st }) { mut v =>
+                if has_live {
+                    // El chat abierto queda a la vista aunque el workspace esté plegado.
+                    let dot = if s.live.asks.len() > 0u64 {
+                        p.amber
+                    } else if sessions.chat.is_busy(s.live) {
+                        p.accent
+                    } else if s.live.phase == sessions.chat.Phase.Failed {
+                        p.red
+                    } else {
+                        ui.Color.from_rgb(0x4ade80u32, 1.0)
+                    }
+                    chat_row(mut v, "en_curso", s.live.title, s.live_open, .Some(dot), p, Msg.ShowLive)
+                }
+                if unfolded {
+                    let total = ws.rows.len()
+                    let full = contains(s.unfolded_all, ws.key)
+                    let shown = if full || total <= ROWS_SHORT { total } else { ROWS_SHORT }
+                    for r in 0..shown {
+                        let info = s.sessions[ws.rows[r]]
+                        if !(has_live && info.path == s.live.session) {
+                            let on = !s.live_open && s.open_path == info.path
+                            chat_row(mut v, info.file_name, info.title, on, .None, p, Msg.OpenSession { path: info.path.clone() })
+                        }
+                    }
+                    if total > shown {
+                        v.row("mas", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 28.0 }, align: .Center, style: more_row_st }) { mut v =>
+                            v.on_click(.ShowAll { key: ws.key.clone() })
+                            v.text_box("lbl", "Ver ${total - shown} más", .Fill, .Hug, more_st)
+                        }
+                    }
+                    if total == 0u64 && !has_live {
+                        v.row("vacio", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 28.0 }, align: .Center, style: more_row_st }) { mut v =>
+                            v.on_click(.NewIn { key: ws.key.clone() })
+                            v.text_box("lbl", "Empezar la primera sesión", .Fill, .Hug, more_st)
+                        }
+                    }
+                    if !has_live {
+                        v.row("quitar", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 28.0 }, align: .Center, style: more_row_st }) { mut v =>
+                            v.on_click(.DropWorkspace { key: ws.key.clone() })
+                            v.text_box("lbl", "Quitar de la lista", .Fill, .Hug, more_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn chat_row(mut v: ui.View<Msg>, key: str, title: str, active: bool, move dot: Option<ui.Color>, p: Palette, move msg: Msg) {
+    let base = if active { p.active } else { p.sidebar }
+    let st = v.style(ui.Style {
+        bg: .Some(base)
+        hover_bg: .Some(if active { p.active } else { p.hover })
+        pressed_bg: .Some(p.active)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        clip_children: true
+    })
+    let txt_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+    v.row(key, ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 32.0 }, align: .Center, gap: 9.0, style: st }) { mut v =>
+        match dot {
+            .Some(ink) => {
+                let dot_st = v.style(ui.Style { bg: .Some(ink), corners: .Circle })
+                v.rect("dot", ui.Box { w: ui.Sizing.Fixed { pt: 8.0 }, h: ui.Sizing.Fixed { pt: 8.0 }, style: dot_st })
+            }
+            .None => ()
+        }
+        v.text_box("title", sessions.model.truncate_chars(title, 32u64), .Fill, ui.Sizing.Fixed { pt: 18.0 }, txt_st)
+    }
+    v.on_click(move msg)
+}
