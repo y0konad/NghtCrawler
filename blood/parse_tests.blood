@@ -50,11 +50,11 @@ test "parse_thread_text arma entradas, saltea sistema y líneas rotas" {
     assert meta.model == "deepseek-ai/DeepSeek-V4.1-Flash"
     assert meta.name == ""
     assert meta.context_tokens == 0u64
-    assert entries[0].label == "VOS"
+    assert entries[0].label == ""
     assert entries[0].text == "Arreglar el visor\npor favor"
     assert entries[1].kind is sessions.model.EntryKind.Thinking
     assert entries[1].label == "RAZONAMIENTO"
-    assert entries[2].label == "ASISTENTE"
+    assert entries[2].label == "Agente"
     assert entries[2].text == "Listo"
     assert entries[3].kind is sessions.model.EntryKind.Tools
     assert entries[3].label.starts_with("HERRAMIENTA · bash · ")
@@ -62,7 +62,7 @@ test "parse_thread_text arma entradas, saltea sistema y líneas rotas" {
     assert entries[4].label == "RESULTADO"
     assert entries[4].text == "salida del comando"
     assert entries[5].text == "segundo mensaje"
-    assert entries[6].label == "ASISTENTE"
+    assert entries[6].label == "Agente"
     assert entries[6].text == "respuesta directa"
 }
 
@@ -80,7 +80,7 @@ test "parse_thread_text recorta textos largos y conserva las últimas 800 entrad
     assert entries.len() == 800u64
     assert meta.version == 0u64
     assert entries[0].text == "msg 6"
-    assert entries[799].label == "ASISTENTE"
+    assert entries[799].label == "Agente"
     assert std.text.char_count(entries[799].text) == sessions.parse.MAX_TEXT_CHARS
 }
 
@@ -122,7 +122,7 @@ test "read_head, scan_sessions y load_thread leen archivos reales sin romperse" 
         assert err == ""
         assert meta.version == 3u64
         assert entries.len() == 7u64
-        assert entries[0].label == "VOS"
+        assert entries[0].label == ""
 
         // La caché evita releer cabeceras ya conocidas.
         let .Some(cached) = cache.lookup(file_a.clone()) else { assert false; return }
@@ -167,7 +167,7 @@ test "parse_thread_text muestra compactación, ramas, notas y eventos de Pi" {
     lines.push(r#"{"type":"session_info","id":"i1","name":"Con nombre"}"#)
     let (entries, meta) = sessions.parse.parse_thread_text(std.text.join(lines, "\n"))
     assert entries.len() == 9u64
-    assert entries[0].label == "VOS"
+    assert entries[0].label == ""
     assert entries[1].label == "Modelo · modelo-b"
     assert entries[1].kind is sessions.model.EntryKind.Event
     assert entries[2].label == "Nivel de razonamiento · high"
@@ -204,7 +204,7 @@ test "parse_thread_text acumula uso y marca errores, cortes e imágenes" {
     lines.push(r#"{"type":"message","id":"a3","message":{"role":"assistant","content":"sigue","usage":"roto","stopReason":7}}"#)
     let (entries, meta) = sessions.parse.parse_thread_text(std.text.join(lines, "\n"))
     assert entries.len() == 7u64
-    assert entries[0].label == "VOS · 1 imagen"
+    assert entries[0].label == "1 imagen"
     assert entries[0].text == ""
     assert entries[1].kind is sessions.model.EntryKind.Thinking
     assert entries[1].text == "Cifrado por el proveedor."

@@ -21,6 +21,15 @@ pub enum Msg {
     ShowAll { key: str }
     OpenSession { path: str }
     Back
+    /// Edita el nombre de la sesión a la vista.
+    Rename
+    RenameChanged { change: ui.FieldChange }
+    RenameSave
+    /// Salir del campo también guarda.
+    RenameBlur
+    /// Terminó de guardarse un nombre en el archivo de su sesión.
+    RenameEnded { ok: bool }
+    NamesFound { lines: Vec<str> }
     ToggleThinking
     ToggleThought { at: u64 }
     ToggleSidebar
@@ -62,6 +71,11 @@ pub enum Msg {
     /// La ruta completa si se escribió una, o el primer resultado.
     PickTyped
     Detach { at: u64 }
+    /// Ctrl+V en el campo, y lo que había para pegar.
+    Paste
+    PasteText { text: str }
+    Captured { path: str }
+    PhotoLoaded { photo: Photo }
     FoldersFound { lines: Vec<str> }
     FoldersEnded
     UsageLines { lines: Vec<str> }
@@ -151,9 +165,22 @@ pub struct State {
     /// Muestra el chat en vivo en lugar del inicio o de una conversación guardada.
     pub live_open: bool = false
 
+    /// Nombre de sesión en edición. El destino se fija al empezar, por si se cambia de pantalla.
+    pub renaming: bool = false
+    pub rename_field: ui.TextField = ui.TextField {}
+    pub rename_live: bool = false
+    pub rename_path: str = ""
+    pub rename_before: str = ""
+    pub rename_queue: Vec<Rename> = Vec.new<Rename>()
+    /// Pedido para buscar los nombres que no están al comienzo de los archivos.
+    pub names_ask: bool = false
+
     /// Modo de permisos elegido, y el que Pi usa si no se le pide otro.
     pub mode: str = "normal"
     pub default_mode: str = "normal"
+    /// Modo del próximo chat nuevo: el de otra sesión no se le pasa.
+    pub home_mode: str = "normal"
+    pub session_modes: Vec<sessions.prefs.SessionMode> = Vec.new<sessions.prefs.SessionMode>()
     pub modes_open: bool = false
 
     /// Buscador de carpetas para un workspace nuevo.
@@ -161,6 +188,14 @@ pub struct State {
     pub picker_query: ui.TextField = ui.TextField {}
     pub picker_focused: bool = false
     pub attached: Vec<sessions.files.Hit> = Vec.new<sessions.files.Hit>()
+    /// Imágenes ya cargadas, las que faltan y la que se está achicando; `photos_ask` pide revisarlas.
+    pub photos: Vec<Photo> = Vec.new<Photo>()
+    pub photo_queue: Vec<str> = Vec.new<str>()
+    pub photo_loading: str = ""
+    pub photos_ask: bool = false
+    pub paste_ask: bool = false
+    /// Alto real de lo que se abre y se cierra, medido en el último dibujo: solo se conoce ahí.
+    pub tall: Tall = Tall {}
     /// Pedido para abrir el selector de archivos, y si ya hay uno abierto.
     pub browse_ask: bool = false
     pub browsing: bool = false
@@ -277,6 +312,9 @@ priv fn focus_draft(mut s: State, mut cmds: ui.Cmds<Msg>) {
 
 priv fn set_mode(mut s: State, mode: str) {
     s.mode = mode.clone()
+    if at_home(s) {
+        s.home_mode = mode.clone()
+    }
     if s.live_open && s.live.phase != sessions.chat.Phase.Failed {
         sessions.chat.set_mode(mut s.live, mode)
     }
@@ -287,6 +325,7 @@ priv fn show_home(mut s: State) {
     s.open_path = ""
     s.live_open = false
     s.draft_error = ""
+    s.mode = s.home_mode.clone()
 }
 
 priv fn go_home(mut s: State, move workspace: Option<str>, mut cmds: ui.Cmds<Msg>) {
@@ -300,12 +339,13 @@ priv fn show_live(mut s: State) {
     s.live_open = true
     s.open_path = ""
     s.flipped = Vec.new<u64>()
+    s.photos_ask = true
     show_live_mode(mut s)
 }
 
 priv fn show_live_mode(mut s: State) {
     if s.live.want_mode.len == 0u64 && s.live.mode.len > 0u64 {
-        s.mode = s.live.mode.clone()
+        s.mode = sessions.chat.shown_mode(s.live)
     }
 }
 
@@ -321,7 +361,9 @@ priv fn open_session(mut s: State, path: str, mut cmds: ui.Cmds<Msg>) needs { st
     close_panels(mut s)
     s.live_open = false
     s.open_path = path.clone()
+    s.mode = sessions.prefs.mode_of(s.session_modes, path, s.default_mode)
     s.flipped = Vec.new<u64>()
+    s.tall.thoughts = Vec.new<f32>()
     load_opened(mut s, false)
 }
 
@@ -402,6 +444,28 @@ priv fn save_prefs(mut s: State) needs { std.sys.Fs } {
     }
 }
 
+priv fn modes_file(home: str) -> str {
+    sessions.model.join_path(home, ".local/share/sesiones-pi/modos.jsonl")
+}
+
+/// Guarda el modo que Gentle confirmó para el chat abierto, para retomarlo igual.
+priv fn keep_mode(mut s: State) needs { std.sys.Fs } {
+    if s.live.want_mode.len > 0u64 || s.live.mode.len == 0u64 || s.live.session.len == 0u64 {
+        return
+    }
+    if !sessions.prefs.remember_mode(mut s.session_modes, s.live.session, sessions.chat.shown_mode(s.live), s.default_mode) {
+        return
+    }
+    let ok: bool = try {
+        std.sys.Fs.make_dir_all(sessions.model.join_path(s.home, ".local/share/sesiones-pi"))?
+        std.sys.write_text(modes_file(s.home), sessions.prefs.modes_text(s.session_modes))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        s.draft_error = "No se pudo guardar el modo de la sesión."
+    }
+}
+
 priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
     let there: bool = try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
     there
@@ -449,10 +513,14 @@ priv fn submit(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
         s.draft_error = "Pi está respondiendo en otro chat. Esperá a que termine o detenelo."
         return
     }
+    let was_open = s.live_open
     let text = sessions.files.with_paths(typed, s.attached)
     let images = sessions.files.images_json(s.attached)
-    // Solo se pide un modo si difiere del que Pi trae por defecto.
-    let mode = if s.mode == s.default_mode { "" } else { s.mode.clone() }
+    // Solo se pide un modo si difiere del que Pi trae por defecto, o del que tenía la sesión: Pi
+    // restaura CTF y Box al reabrirla.
+    let had = if s.live_open { s.live.session.clone() } else { s.open_path.clone() }
+    let kept = s.mode == s.default_mode && sessions.prefs.mode_of(s.session_modes, had, s.default_mode) == s.mode
+    let mode = if kept { "" } else { s.mode.clone() }
     if s.live_open && alive {
         sessions.chat.send(mut s.live, text, images)
     } else if s.live_open {
@@ -477,7 +545,9 @@ priv fn submit(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
     s.attached = Vec.new<sessions.files.Hit>()
     s.draft_error = ""
     s.draft.set("")
-    add_folder(mut s, s.live.cwd.clone())
+    if !(was_open && alive) {
+        add_folder(mut s, s.live.cwd.clone())
+    }
     focus_draft(mut s, mut cmds)
 }
 
@@ -501,6 +571,7 @@ priv fn attach_all(mut s: State, lines: Vec<str>) needs { std.sys.Fs } {
         let there: bool = try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
         if there && !known {
             s.attached.push(sessions.files.file_hit(path, s.home))
+            s.photos_ask = true
         }
     }
 }
@@ -521,6 +592,7 @@ priv fn file_stat(path: str) -> (u64, i64) needs { std.sys.Fs } {
 }
 
 priv fn load_opened(mut s: State, force: bool) needs { std.sys.Fs } {
+    s.photos_ask = true
     // Con el chat en vivo a la vista el archivo abierto no se muestra: releerlo sería trabajo perdido.
     if s.live_open {
         return
@@ -638,8 +710,11 @@ pub fn state_for_home(home: str) -> State needs { std.sys.Fs, std.sys.Clock } {
     rescan(mut state, false)
     state.default_mode = read_default_mode(home)
     state.mode = state.default_mode.clone()
+    state.home_mode = state.default_mode.clone()
+    state.session_modes = sessions.prefs.parse_modes(std.sys.Fs.read_text(modes_file(home)) ?? "")
     state.prefs = sessions.prefs.parse(std.sys.Fs.read_text(prefs_file(home)) ?? "")
     state.show_thinking = state.prefs.thoughts
+    state.names_ask = true
     if state.workspaces.len() > 0u64 {
         state.expanded.push(state.workspaces[0u64].key.clone())
     }
@@ -696,6 +771,15 @@ pub fn handle(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         .ShowAll { key } => { toggle(mut s.unfolded_all, key) }
         .OpenSession { path } => { open_session(mut s, path, mut cmds) }
         .Back => { go_home(mut s, s.workspace.clone(), mut cmds) }
+        .Rename => { start_rename(mut s, mut cmds) }
+        .RenameChanged { change } => { let _ = s.rename_field.apply_change(change) }
+        .RenameSave => {
+            save_rename(mut s)
+            focus_draft(mut s, mut cmds)
+        }
+        .RenameBlur => { save_rename(mut s) }
+        .RenameEnded { ok } => { rename_ended(mut s, ok) }
+        .NamesFound { lines } => { names_found(mut s, lines) }
         .ToggleThinking => {
             s.show_thinking = !s.show_thinking
             s.flipped = Vec.new<u64>()
@@ -737,7 +821,10 @@ pub fn handle(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         }
         .ShowLive => { show_live(mut s) }
         .Escape => {
-            if s.modes_open || s.picker_open || s.settings_open {
+            if s.renaming {
+                s.renaming = false
+                focus_draft(mut s, mut cmds)
+            } else if s.modes_open || s.picker_open || s.settings_open {
                 close_panels(mut s)
                 focus_draft(mut s, mut cmds)
             } else if s.draft_focused {
@@ -834,7 +921,23 @@ pub fn handle(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 toggle(mut s.expanded, key)
             }
         }
-        .Detach { at } => { detach(mut s, at) }
+        .Detach { at } => {
+            detach(mut s, at)
+            s.photos_ask = true
+        }
+        .Paste => { s.paste_ask = true }
+        .PasteText { text } => { let _ = s.draft.paste(text) }
+        .Captured { path } => {
+            if path == NO_CLIPBOARD {
+                s.draft_error = "No se pudo pegar la imagen: falta instalar wl-clipboard."
+            } else {
+                let one = Vec.new<str>()
+                one.push(move path)
+                s.draft_error = ""
+                attach_all(mut s, one)
+            }
+        }
+        .PhotoLoaded { photo } => { photo_loaded(mut s, move photo) }
         .FoldersFound { lines } => {
             for line in lines {
                 match sessions.files.parse_folder(line, s.home) {
@@ -902,10 +1005,12 @@ pub fn handle(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 s.usage_ask = true
                 rescan(mut s, false)
             }
+            sync_live_name(mut s)
             // Gentle manda: si el modo cambió por otra vía, o no se pudo cambiar, el botón lo refleja.
             if s.live_open {
                 show_live_mode(mut s)
             }
+            keep_mode(mut s)
             take_returned(mut s)
         }
         .EngineEnded { detail } => {
@@ -946,17 +1051,23 @@ priv fn draw_behind(s: State, mut v: ui.View<Msg>) {
 
 priv fn draw_all(s: State, mut v: ui.View<Msg>, settings: bool) {
     let p = palette(s.prefs)
-    let typing = s.draft_focused || s.picker_focused || s.settings_open
+    let typing = s.draft_focused || s.renaming || s.picker_focused || s.settings_open
     let root_st = v.style(ui.Style { bg: .Some(p.bg) })
     // Una pila: los ajustes se dibujan encima sin quitarle lugar al resto.
     v.stack("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_st }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
-        if s.picker_focused {
+        if s.renaming {
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .RenameSave)
+        } else if s.picker_focused {
             v.key(ui.KeyIn.Enter, ui.Mods {}, .PickTyped)
         } else if s.draft_focused && s.live_open && s.reply.value.len > 0u64 && s.live.asks.len() > 0u64 {
             v.key(ui.KeyIn.Enter, ui.Mods {}, .AnswerSubmit { id: s.live.asks[0u64].id.clone() })
         } else if s.draft_focused {
             v.key(ui.KeyIn.Enter, ui.Mods {}, .Submit)
+        }
+        if s.draft_focused && !(s.live_open && s.live.asks.len() > 0u64) {
+            // En Linux, `cmd` es Ctrl.
+            v.key(ui.KeyIn.Char { ch: 'v' }, ui.Mods { cmd: true }, .Paste)
         }
         if !typing {
             if !at_home(s) {
@@ -1135,6 +1246,45 @@ priv fn pump_chooser(mut eng: sessions.engine.Engine, mut s: State) -> Option<Ms
     if got.lines.len() == 0u64 && !got.ended { Option.None } else { Option.Some(Msg.Chosen { lines: got.lines.clone(), ended: got.ended }) }
 }
 
+/// Guarda los nombres pendientes, de a uno, en un proceso aparte.
+priv fn pump_rename(mut eng: sessions.engine.Engine, mut s: State) -> Option<Msg> needs { std.sys.Process } {
+    if !eng.running() && s.rename_queue.len() > 0u64 {
+        if !eng.run_rename(s.rename_queue[0u64].path, s.rename_queue[0u64].name) {
+            return Option.Some(Msg.RenameEnded { ok: false })
+        }
+    }
+    let got = eng.poll()
+    if !got.ended {
+        // `listo` llega junto con el fin del proceso o apenas antes.
+        if got.lines.len() == 0u64 {
+            return Option.None
+        }
+        eng.stop()
+    }
+    Option.Some(Msg.RenameEnded { ok: got.lines.len() > 0u64 && got.lines[0u64] == "listo" })
+}
+
+/// Al cerrar la app, termina de guardar lo que quedó en la cola. `close` espera al proceso.
+priv fn finish_renames(mut eng: sessions.engine.Engine, mut s: State) needs { std.sys.Process } {
+    while s.rename_queue.len() > 0u64 {
+        if !eng.running() {
+            let _ = eng.run_rename(s.rename_queue[0u64].path, s.rename_queue[0u64].name)
+        }
+        eng.stop()
+        rename_ended(mut s, true)
+    }
+}
+
+/// Busca los nombres de las sesiones una vez, al abrir la app.
+priv fn pump_names(mut eng: sessions.engine.Engine, mut s: State) -> Option<Msg> needs { std.sys.Process } {
+    if s.names_ask {
+        s.names_ask = false
+        let _ = eng.run("grep", find_names_args(s.home))
+    }
+    let got = eng.poll()
+    if got.lines.len() == 0u64 { Option.None } else { Option.Some(Msg.NamesFound { lines: got.lines.clone() }) }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost } {
         if (std.sys.Env.arg(0u64) ?? "") == "--uso" {
@@ -1144,7 +1294,7 @@ pub fn main() -> u8 {
         let state = initial_state()
         state.greeting = (std.time.wall_ns() / 1000000000i64).to_u64()
         state.context_limit = try { sessions.engine.context_limit(sessions.engine.profile_json())? } catch { std.json.Bad { .. } => 0u64 }
-        let sh = ui.Window.open(1180.0, 760.0, "Sesiones Pi", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        let sh = ui.Window.open(1180.0, 760.0, "NghtCrawler", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
         if !sh.is_open() {
             return 2u8
         }
@@ -1161,6 +1311,10 @@ pub fn main() -> u8 {
         let counter = sessions.engine.Engine.new()
         let finder = sessions.engine.Engine.new()
         let chooser = sessions.engine.Engine.new()
+        let renamer = sessions.engine.Engine.new()
+        let namer = sessions.engine.Engine.new()
+        let shrinker = sessions.engine.Engine.new()
+        let paster = sessions.engine.Engine.new()
         let events = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
         let live_end: f32 = 0.0
         let hidden_ready = false
@@ -1204,6 +1358,9 @@ pub fn main() -> u8 {
                 hidden = open_hidden(w, photo)
                 let _ = capture_behind(state, w, mut hidden)
             }
+            if measure(w, mut state) {
+                w.invalidate()
+            }
             live_end = if state.live_open { follow_end(mut w, live_end) } else { 0.0 }
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
             let open = sh.poll_inputs_with(16u64, mut into, mut w, mut state, ui.OutlineText {}, draw, |mut s, move msg, move cmds| {
@@ -1230,6 +1387,30 @@ pub fn main() -> u8 {
                 })
                 .None => ()
             }
+            match pump_rename(mut renamer, mut state) {
+                .Some(msg) => ui.dispatch_with(mut w, mut state, move msg, draw, |mut s, move m, move cmds| {
+                    handle(mut s, move m, move cmds)
+                })
+                .None => ()
+            }
+            match pump_names(mut namer, mut state) {
+                .Some(msg) => ui.dispatch_with(mut w, mut state, move msg, draw, |mut s, move m, move cmds| {
+                    handle(mut s, move m, move cmds)
+                })
+                .None => ()
+            }
+            match pump_photos(mut shrinker, mut state, mut sh) {
+                .Some(msg) => ui.dispatch_with(mut w, mut state, move msg, draw, |mut s, move m, move cmds| {
+                    handle(mut s, move m, move cmds)
+                })
+                .None => ()
+            }
+            match pump_paste(mut paster, mut state, sh) {
+                .Some(msg) => ui.dispatch_with(mut w, mut state, move msg, draw, |mut s, move m, move cmds| {
+                    handle(mut s, move m, move cmds)
+                })
+                .None => ()
+            }
             match pump_chooser(mut chooser, mut state) {
                 .Some(msg) => ui.dispatch_with(mut w, mut state, move msg, draw, |mut s, move m, move cmds| {
                     handle(mut s, move m, move cmds)
@@ -1238,6 +1419,11 @@ pub fn main() -> u8 {
             }
         }
         hidden.close()
+        finish_renames(mut renamer, mut state)
+        renamer.close()
+        namer.close()
+        shrinker.close()
+        paster.close()
         chooser.close()
         finder.close()
         counter.close()

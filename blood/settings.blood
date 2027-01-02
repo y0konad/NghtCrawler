@@ -52,7 +52,7 @@ priv fn paint_gear(mut c: ui.canvas.Ctx, size: f32, angle: f32, ink: ui.Color) {
 /// Ventana modal centrada. Lo que queda detrás se oscurece y no recibe clics: el primero afuera la
 /// cierra.
 priv fn draw_settings(s: State, mut v: ui.View<Msg>, p: Palette) {
-    let seen = v.spring("ajustes_ver", if s.settings_open { 1.0 } else { 0.0 }, ui.motion.SETTLE)
+    let seen = v.spring("ajustes_ver", if s.settings_open { 1.0 } else { 0.0 }, EVEN)
     if seen <= 0.0 {
         return
     }
@@ -437,8 +437,7 @@ priv fn swatch(mut v: ui.View<Msg>, id: str, on: bool, p: Palette) {
 
 priv fn switch(mut v: ui.View<Msg>, on: bool, p: Palette, move msg: Msg) {
     // Mismo ritmo al prender y al apagar; los de la librería apagan más rápido.
-    let pace = ui.motion.Spring { duration: 0.3, bounce: 0.0 }
-    let at = v.spring("perilla", if on { 1.0 } else { 0.0 }, ui.motion.Token { enter: pace, exit: pace })
+    let at = v.spring("perilla", if on { 1.0 } else { 0.0 }, EVEN)
     let track = ui.Color.mix_srgb(if p.light { p.field_line } else { rgb(0x4a4a4au32) }, p.accent, at)
     let track_st = v.style(ui.Style { bg: .Some(track), hover_bg: .Some(track), pressed_bg: .Some(track), corners: .Capsule })
     let knob_st = v.style(ui.Style { bg: .Some(p.white), corners: .Circle })

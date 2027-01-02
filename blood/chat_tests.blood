@@ -60,6 +60,18 @@ test "las herramientas y la compactación se informan mientras corren" {
     assert l.entries.len() == 1u64
 }
 
+test "una compactación antes de responder cuenta como ocupado" {
+    let l = started()
+    l.phase = sessions.chat.Phase.Ready
+    sessions.chat.feed(mut l, r#"{"type":"compaction_start","reason":"threshold"}"#)
+    assert sessions.chat.is_busy(l)
+    sessions.chat.feed(mut l, r#"{"type":"compaction_end","reason":"threshold","aborted":true}"#)
+    assert !sessions.chat.is_busy(l)
+    sessions.chat.feed(mut l, r#"{"type":"compaction_start","reason":"threshold"}"#)
+    sessions.chat.ended(mut l, "")
+    assert !sessions.chat.is_busy(l)
+}
+
 test "los diálogos se responden una sola vez y detener los cancela" {
     let l = started()
     sessions.chat.feed(mut l, r#"{"type":"extension_ui_request","id":"a","method":"confirm","title":"¿Borrar?","message":"Detalle"}"#)
@@ -233,4 +245,94 @@ test "el perfil de la app fija el modelo" {
     let none: str = sessions.engine.model_of("{}")?
     assert none == ""
     assert !std.text.join(sessions.engine.pi_args("/h", "/p", "", "", none, "high"), " ").contains("--model")
+}
+
+test "el aviso de Gentle al terminar se muestra en español" {
+    let l = sessions.chat.Live {}
+    sessions.chat.feed(mut l, r#"{"type":"extension_ui_request","id":"n","method":"notify","message":"* Worked for 3s · 53.0 tok/s"}"#)
+    assert l.notice == "Respondió en 3 s · 53,0 tokens por segundo"
+    sessions.chat.feed(mut l, r#"{"type":"extension_ui_request","id":"n","method":"notify","message":"Otro aviso v1.2"}"#)
+    assert l.notice == "Otro aviso v1.2"
+}
+
+test "el chat suma lo que consumió cada respuesta" {
+    let l = sessions.chat.Live {}
+    for i in 0..2u64 {
+        sessions.chat.feed(mut l, r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hola"}],"usage":{"input":1000,"output":50,"cacheRead":4000,"cacheWrite":200,"totalTokens":5250,"cost":{"total":0.01}}}}"#)
+    }
+    assert l.meta.input_tokens == 10400u64
+    assert l.meta.output_tokens == 100u64
+    assert l.meta.cost_micros == 20000u64
+    assert l.meta.context_tokens == 5250u64
+}
+
+const LAB_CTF: str = r#"{"type":"extension_ui_request","id":"s","method":"setStatus","statusKey":"pi:ctf","statusText":"CTF"}"#
+const LAB_CTF_OFF: str = r#"{"type":"extension_ui_request","id":"s","method":"setStatus","statusKey":"pi:ctf"}"#
+const LAB_BOX: str = r#"{"type":"extension_ui_request","id":"s","method":"setStatus","statusKey":"pi:box","statusText":"BOX"}"#
+
+priv fn last_line(l: sessions.chat.Live) -> str {
+    l.outbox[l.outbox.len() - 1u64].clone()
+}
+
+test "CTF y Box se activan con sus comandos y de a un paso por vez" {
+    let l = started()
+    status(mut l, "NORMAL")
+    sessions.chat.set_mode(mut l, "ctf")
+    assert last_line(l) == r#"{"id":"modo","type":"prompt","message":"/ctf"}"#
+    status(mut l, "SUPER-YOLO")
+    sessions.chat.feed(mut l, LAB_CTF)
+    sessions.chat.feed(mut l, r#"{"type":"extension_ui_request","id":"n","method":"notify","message":"CTF ON"}"#)
+    sessions.chat.feed(mut l, MODE_DONE)
+    assert l.want_mode == ""
+    assert sessions.chat.shown_mode(l) == "ctf"
+    assert l.notice == ""
+    // De uno a otro: primero sale del que está.
+    sessions.chat.set_mode(mut l, "box")
+    assert last_line(l) == r#"{"id":"modo","type":"prompt","message":"/ctf off"}"#
+    sessions.chat.feed(mut l, LAB_CTF_OFF)
+    status(mut l, "NORMAL")
+    sessions.chat.feed(mut l, MODE_DONE)
+    assert last_line(l) == r#"{"id":"modo","type":"prompt","message":"/box"}"#
+    status(mut l, "SUPER-YOLO")
+    sessions.chat.feed(mut l, LAB_BOX)
+    sessions.chat.feed(mut l, MODE_DONE)
+    assert sessions.chat.shown_mode(l) == "box"
+    assert l.error == ""
+}
+
+test "al salir de CTF el modo elegido se pide después, no a la vez" {
+    let l = started()
+    sessions.chat.feed(mut l, LAB_CTF)
+    let before = l.outbox.len()
+    sessions.chat.set_mode(mut l, "yolo")
+    assert l.outbox.len() == before + 1u64
+    sessions.chat.feed(mut l, LAB_CTF_OFF)
+    status(mut l, "NORMAL")
+    sessions.chat.feed(mut l, MODE_DONE)
+    assert last_line(l) == r#"{"id":"modo","type":"prompt","message":"/gentle:mode yolo"}"#
+    status(mut l, "YOLO")
+    sessions.chat.feed(mut l, MODE_DONE)
+    assert sessions.chat.shown_mode(l) == "yolo"
+    assert l.want_mode == ""
+}
+
+test "una sesión en CTF que Pi restauró no lo pide de nuevo" {
+    let l = sessions.chat.Live {}
+    sessions.chat.begin(mut l, "/p", "/s/a.jsonl", "T", Vec.new<sessions.model.Entry>(), sessions.model.ThreadMeta {}, "hola", "", "ctf")
+    status(mut l, "SUPER-YOLO")
+    sessions.chat.feed(mut l, LAB_CTF)
+    sessions.chat.feed(mut l, READY)
+    assert l.phase == sessions.chat.Phase.Ready
+    assert l.outbox.len() == 2u64
+    assert sessions.chat.shown_mode(l) == "ctf"
+}
+
+test "si CTF no se activa, el mensaje no se envía" {
+    let l = sessions.chat.Live {}
+    sessions.chat.begin(mut l, "/p", "", "T", Vec.new<sessions.model.Entry>(), sessions.model.ThreadMeta {}, "hola", "", "ctf")
+    status(mut l, "NORMAL")
+    sessions.chat.feed(mut l, READY)
+    sessions.chat.feed(mut l, MODE_DONE)
+    assert l.returned == "hola"
+    assert l.error == "No se pudo activar el modo ctf. El mensaje no se envió."
 }

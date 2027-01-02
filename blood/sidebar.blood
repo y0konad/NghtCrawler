@@ -9,13 +9,16 @@ const USER_INITIAL: str = "Y"
 const AVATAR: f32 = 32.0
 /// Charlas que se ven al desplegar un workspace, antes de "Ver más".
 const ROWS_SHORT: u64 = 8u64
+const CHAT_ROW_H: f32 = 32.0
+const MORE_ROW_H: f32 = 28.0
+const LIST_END: f32 = 4.0
 
 /// Barra completa o plegada en iconos. Al cambiar, el ancho se mueve de a poco y una se desvanece
 /// sobre la otra.
 priv fn draw_sidebar(s: State, mut v: ui.View<Msg>, p: Palette) {
-    let open = v.spring("barra_ver", if s.sidebar_open { 1.0 } else { 0.0 }, ui.motion.REFLOW)
+    let open = v.spring("barra_ver", if s.sidebar_open { 1.0 } else { 0.0 }, EVEN)
     let turned = if s.settings_open { 2.0 } else if s.gear_hover { 1.0 } else { 0.0 }
-    let angle = v.spring("tuerca_giro", turned, ui.motion.REFLOW) * TAU / 8.0
+    let angle = v.spring("tuerca_giro", turned, EVEN) * TAU / 8.0
     let box_st = v.style(ui.Style { bg: .Some(p.sidebar), clip_children: true })
     v.stack("barra", ui.Box { w: ui.Sizing.Fixed { pt: RAIL_W + (SIDEBAR_W - RAIL_W) * open }, h: .Fill, style: box_st }) { mut v =>
         if open < 1.0 {
@@ -109,7 +112,7 @@ priv fn draw_sidebar_full(s: State, mut v: ui.View<Msg>, p: Palette, opacity: f3
             gap: 2.0
             style: brand_row_st
         }) { mut v =>
-            v.text_box("brand_txt", "Sesiones Pi", .Fill, .Hug, brand_st)
+            v.text_box("brand_txt", "NghtCrawler", .Fill, .Hug, brand_st)
             icon_button(mut v, "panel", Glyph.Panel, p.sidebar, p, Msg.ToggleSidebar)
         }
         nav_row(mut v, "inicio", Glyph.Home, "Inicio", at_home(s) && s.workspace is .None, p, Msg.Home)
@@ -173,37 +176,36 @@ priv fn draw_workspace(s: State, mut v: ui.View<Msg>, p: Palette, i: u64) {
         radius: 8.0
         pad: ui.Insets.xy(10.0, 0.0)
     })
-    let list_st = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 4.0 } })
+    let list_st = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: LIST_END } })
     let has_live = s.live.phase != sessions.chat.Phase.Off && s.live.cwd == ws.key
+    let (ink, _) = live_state(s, p)
+    let total = ws.rows.len()
+    let full = contains(s.unfolded_all, ws.key)
+    let shown = if full || total <= ROWS_SHORT { total } else { ROWS_SHORT }
 
     v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+        let open = v.spring("abierto", if unfolded { 1.0 } else { 0.0 }, EVEN)
+        let tall = v.spring("alto", rows_height(s, ws, shown, has_live), EVEN)
         v.row("head", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 40.0 }, align: .Center, gap: 2.0, style: head_st }) { mut v =>
             v.on_click(.ToggleWorkspace { key: ws.key.clone() })
             icon(mut v, "ic", Glyph.Folder, 16.0, p.muted)
             v.spacer("gap", ui.Sizing.Fixed { pt: 8.0 }, ui.Sizing.Fixed { pt: 1.0 })
             v.text_box("name", sessions.model.truncate_chars(ws.name, 20u64), .Fill, ui.Sizing.Fixed { pt: 18.0 }, name_st)
+            if has_live && !unfolded {
+                // Plegado, el punto avisa que adentro hay un chat abierto y en qué está.
+                let dot_st = v.style(ui.Style { bg: .Some(ink), corners: .Circle })
+                v.rect("vivo", ui.Box { w: ui.Sizing.Fixed { pt: 8.0 }, h: ui.Sizing.Fixed { pt: 8.0 }, style: dot_st })
+                v.spacer("gap_vivo", ui.Sizing.Fixed { pt: 6.0 }, ui.Sizing.Fixed { pt: 1.0 })
+            }
             icon_button(mut v, "nuevo", Glyph.Plus, p.sidebar, p, Msg.NewIn { key: ws.key.clone() })
-            icon_button(mut v, "historial", if unfolded { Glyph.Up } else { Glyph.Clock }, p.sidebar, p, Msg.ToggleWorkspace { key: ws.key.clone() })
+            fold_button(mut v, "historial", open, p, Msg.ToggleWorkspace { key: ws.key.clone() })
         }
-        if has_live || unfolded {
-            v.col("rows", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: list_st }) { mut v =>
-                if has_live {
-                    // El chat abierto queda a la vista aunque el workspace esté plegado.
-                    let dot = if s.live.asks.len() > 0u64 {
-                        p.amber
-                    } else if sessions.chat.is_busy(s.live) {
-                        p.accent
-                    } else if s.live.phase == sessions.chat.Phase.Failed {
-                        p.red
-                    } else {
-                        ui.Color.from_rgb(0x4ade80u32, 1.0)
+        if open > 0.0 {
+            v.stack("rows", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: tall * open }, style: clip_style(mut v) }) { mut v =>
+                v.col("lista", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: list_st }) { mut v =>
+                    if has_live {
+                        chat_row(mut v, "en_curso", s.live.title, s.live_open, .Some(ink), p, Msg.ShowLive)
                     }
-                    chat_row(mut v, "en_curso", s.live.title, s.live_open, .Some(dot), p, Msg.ShowLive)
-                }
-                if unfolded {
-                    let total = ws.rows.len()
-                    let full = contains(s.unfolded_all, ws.key)
-                    let shown = if full || total <= ROWS_SHORT { total } else { ROWS_SHORT }
                     for r in 0..shown {
                         let info = s.sessions[ws.rows[r]]
                         if !(has_live && info.path == s.live.session) {
@@ -212,19 +214,19 @@ priv fn draw_workspace(s: State, mut v: ui.View<Msg>, p: Palette, i: u64) {
                         }
                     }
                     if total > shown {
-                        v.row("mas", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 28.0 }, align: .Center, style: more_row_st }) { mut v =>
+                        v.row("mas", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: MORE_ROW_H }, align: .Center, style: more_row_st }) { mut v =>
                             v.on_click(.ShowAll { key: ws.key.clone() })
                             v.text_box("lbl", "Ver ${total - shown} más", .Fill, .Hug, more_st)
                         }
                     }
                     if total == 0u64 && !has_live {
-                        v.row("vacio", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 28.0 }, align: .Center, style: more_row_st }) { mut v =>
+                        v.row("vacio", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: MORE_ROW_H }, align: .Center, style: more_row_st }) { mut v =>
                             v.on_click(.NewIn { key: ws.key.clone() })
                             v.text_box("lbl", "Empezar la primera sesión", .Fill, .Hug, more_st)
                         }
                     }
                     if !has_live {
-                        v.row("quitar", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 28.0 }, align: .Center, style: more_row_st }) { mut v =>
+                        v.row("quitar", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: MORE_ROW_H }, align: .Center, style: more_row_st }) { mut v =>
                             v.on_click(.DropWorkspace { key: ws.key.clone() })
                             v.text_box("lbl", "Quitar de la lista", .Fill, .Hug, more_st)
                         }
@@ -233,6 +235,42 @@ priv fn draw_workspace(s: State, mut v: ui.View<Msg>, p: Palette, i: u64) {
             }
         }
     }
+}
+
+/// Alto de la lista desplegada; la animación lo necesita antes de dibujarla.
+priv fn rows_height(s: State, ws: sessions.model.Workspace, shown: u64, has_live: bool) -> f32 {
+    let chats = if has_live { 1u64 } else { 0u64 }
+    for r in 0..shown {
+        if !(has_live && s.sessions[ws.rows[r]].path == s.live.session) {
+            chats += 1u64
+        }
+    }
+    let extra = if has_live { 0u64 } else { 1u64 }
+    if ws.rows.len() > shown || (ws.rows.len() == 0u64 && !has_live) {
+        extra += 1u64
+    }
+    chats.to_f32() * CHAT_ROW_H + extra.to_f32() * MORE_ROW_H + LIST_END
+}
+
+/// Flecha que se da vuelta a medida que la lista se abre.
+priv fn fold_button(mut v: ui.View<Msg>, key: str, open: f32, p: Palette, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(p.sidebar), hover_bg: .Some(p.active), pressed_bg: .Some(p.active), radius: 8.0 })
+    let ink = p.muted
+    v.row(key, ui.Box {
+        w: ui.Sizing.Fixed { pt: 30.0 }
+        h: ui.Sizing.Fixed { pt: 30.0 }
+        align: .Center
+        justify: .Center
+        style: st
+    }) { mut v =>
+        v.canvas_static("ic", ui.Size { w: 16.0, h: 16.0 }, |mut c| {
+            let st = ui.canvas.StrokeStyle { width: 1.4, ink: ink, caps: ui.CAP_ROUND }
+            let (edge, tip) = (6.0 + 4.0 * open, 10.0 - 4.0 * open)
+            seg(mut c, 1.0, 4.0, edge, 8.0, tip, st)
+            seg(mut c, 1.0, 8.0, tip, 12.0, edge, st)
+        })
+    }
+    v.on_click(move msg)
 }
 
 priv fn chat_row(mut v: ui.View<Msg>, key: str, title: str, active: bool, move dot: Option<ui.Color>, p: Palette, move msg: Msg) {
@@ -246,7 +284,7 @@ priv fn chat_row(mut v: ui.View<Msg>, key: str, title: str, active: bool, move d
         clip_children: true
     })
     let txt_st = v.style(ui.Style { color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
-    v.row(key, ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 32.0 }, align: .Center, gap: 9.0, style: st }) { mut v =>
+    v.row(key, ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: CHAT_ROW_H }, align: .Center, gap: 9.0, style: st }) { mut v =>
         match dot {
             .Some(ink) => {
                 let dot_st = v.style(ui.Style { bg: .Some(ink), corners: .Circle })

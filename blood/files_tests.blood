@@ -66,3 +66,28 @@ test "las carpetas se listan con su ruta y la personal se abrevia" {
     assert sessions.files.parse_folder("basura", "/h/u") is .None
     assert sessions.files.folder_hit("/h/u", 0u64, "/h/u").dir == "~"
 }
+
+test "las imágenes de un mensaje se separan de su texto y el resto queda" {
+    let (text, photos) = sessions.files.split_photos("Mirá\n\nArchivos adjuntos:\n- /h/a b.png\n- /h/b.pdf")
+    assert text == "Mirá\n\nArchivos adjuntos:\n- /h/b.pdf"
+    assert photos.len() == 1u64
+    assert photos[0] == "/h/a b.png"
+    let (only, one) = sessions.files.split_photos("Archivos adjuntos:\n- /h/a.png")
+    assert only == ""
+    assert one.len() == 1u64
+    // Una frase del usuario que menciona el título no se toca.
+    let (same, none) = sessions.files.split_photos("Archivos adjuntos:\nno hay")
+    assert same == "Archivos adjuntos:\nno hay"
+    assert none.len() == 0u64
+}
+
+test "la imagen achicada se lee y entra en su lugar sin deformarse" {
+    let .Some((w, h, tw, th, file)) = sessions.parse_shrunk("640 320 288 144 /run/u/x y") else { assert false; return }
+    assert w == 640u64 && h == 320u64 && tw == 288u64 && th == 144u64 && file == "/run/u/x y"
+    assert sessions.parse_shrunk("9000 320 288 144 /x") is .None
+    assert sessions.parse_shrunk("error") is .None
+    let (fw, fh) = sessions.fit_photo(640.0, 320.0, 150.0, 72.0)
+    assert fw == 144.0 && fh == 72.0
+    let (small, _) = sessions.fit_photo(40.0, 40.0, 320.0, 220.0)
+    assert small == 40.0
+}

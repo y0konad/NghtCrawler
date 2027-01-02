@@ -143,6 +143,9 @@ priv fn count_detail_images(c: std.json.Cursor) -> u64 {
 priv fn read_usage(owner: std.json.Cursor, mut meta: sessions.model.ThreadMeta) -> u64 fails { std.json.Bad } {
     let .Some(usage) = owner.opt_field("usage")? else { return 0u64 }
     meta.output_tokens = sessions.model.add_capped(meta.output_tokens, safe_u64(usage, "output"))
+    for key in ["input", "cacheRead", "cacheWrite"] {
+        meta.input_tokens = sessions.model.add_capped(meta.input_tokens, safe_u64(usage, key))
+    }
     let total = safe_u64(usage, "totalTokens")
     let .Some(cost) = usage.opt_field("cost")? else { return total }
     let .Some(amount) = cost.opt_field("total")? else { return total }
@@ -153,7 +156,7 @@ priv fn read_usage(owner: std.json.Cursor, mut meta: sessions.model.ThreadMeta) 
     total
 }
 
-/// Suma salida y costo al acumulado y devuelve el total de tokens de esa llamada.
+/// Suma entrada, salida y costo al acumulado y devuelve el total de tokens de esa llamada.
 priv fn add_usage(owner: std.json.Cursor, mut meta: sessions.model.ThreadMeta) -> u64 {
     let total: u64 = try { read_usage(owner, mut meta)? } catch { std.json.Bad { .. } => 0u64 }
     total
@@ -189,7 +192,7 @@ priv fn append_assistant_parts(content: std.json.Cursor, mut out: Vec<sessions.m
             if t.trim().len > 0u64 {
                 out.push(sessions.model.Entry {
                     kind: .Assistant
-                    label: "ASISTENTE"
+                    label: "Agente"
                     text: sessions.model.clean_text(t, MAX_TEXT_CHARS)
                 })
             }
@@ -206,7 +209,7 @@ priv fn append_assistant_parts(content: std.json.Cursor, mut out: Vec<sessions.m
                             if t.trim().len > 0u64 {
                                 out.push(sessions.model.Entry {
                                     kind: .Assistant
-                                    label: "ASISTENTE"
+                                    label: "Agente"
                                     text: sessions.model.clean_text(t, MAX_TEXT_CHARS)
                                 })
                             }
@@ -291,9 +294,12 @@ priv fn append_message(c: std.json.Cursor, mut out: Vec<sessions.model.Entry>, m
         let text = collect_text(content)?
         let images = count_images(msg, "content")
         if text.trim().len > 0u64 || images > 0u64 {
-            let pictures = sessions.model.counted(images, "imagen", "imágenes")
-            let label = if images == 0u64 { "VOS" } else { "VOS · ${pictures}" }
-            push_entry(mut out, sessions.model.EntryKind.User, label, text, MAX_TEXT_CHARS)
+            // Lo del usuario va sin etiqueta: se distingue por el lado y el fondo.
+            // Las imágenes que envió la app se muestran; de las demás solo se sabe cuántas son.
+            let (body, photos) = sessions.files.split_photos(text)
+            let label = if images <= photos.len() { "" } else { sessions.model.counted(images, "imagen", "imágenes") }
+            push_entry(mut out, sessions.model.EntryKind.User, label, body, MAX_TEXT_CHARS)
+            out[out.len() - 1u64].photos = move photos
         }
     } else if role == "toolResult" {
         let _ = add_usage(msg, mut meta)

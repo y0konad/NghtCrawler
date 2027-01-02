@@ -171,6 +171,15 @@ pub fn Engine.run(mut e: Engine, program: str, move args: Vec<str>) -> bool need
     true
 }
 
+/// Guarda el nombre de una sesión sin chat abierto. Responde `listo` si lo logró.
+pub fn Engine.run_rename(mut e: Engine, path: str, name: str) -> bool needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push(beside_build("pi/nombre.mjs"))
+    args.push(path.clone())
+    args.push(name.clone())
+    e.run("node", move args)
+}
+
 /// Arranca el contador de tokens: es este mismo programa con `--uso`.
 pub fn Engine.run_usage(mut e: Engine, home: str) -> bool needs { std.sys.Process } {
     let exe: str = std.sys.Process.self_path() ?? ""

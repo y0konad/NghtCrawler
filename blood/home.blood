@@ -67,14 +67,17 @@ priv fn draw_home(s: State, mut v: ui.View<Msg>, p: Palette) {
         pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 40.0 }
         style: home_st
     }) { mut v =>
-        v.text_box("heading_txt", greeting(s.greeting), .Fill, .Hug, heading_st)
-        draw_attached(s, mut v, p, 680.0)
+        // Lo que aparece sobre el campo lleva su separación adentro para abrirse de a poco.
+        v.col("arriba", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+            v.text_box("heading_txt", greeting(s.greeting), .Fill, .Hug, heading_st)
+            draw_attached(s, mut v, p, 680.0, 20.0)
+            draw_draft_error(s, mut v, p, 0.0)
+        }
         draw_composer(s, mut v, p, "Preguntá lo que quieras", 680.0)
-        draw_draft_error(s, mut v, p)
         // El panel abierto ocupa el lugar del uso de tokens para que todo entre en la ventana. Uno
         // se desvanece sobre el otro mientras la altura pasa de la de uno a la del otro.
         let motion = panel_motion(s, mut v)
-        let card_h = v.spring("uso_alto", usage_height(s), ui.motion.REFLOW)
+        let card_h = v.spring("uso_alto", usage_height(s), EVEN)
         let rest_h = card_h + 20.0 + INFO_H
         let h = rest_h + (motion.modes_h - rest_h) * motion.modes + (motion.folders_h - rest_h) * motion.folders
         let shown = 1.0 - motion.modes - motion.folders
@@ -188,7 +191,7 @@ priv fn draw_usage(s: State, mut v: ui.View<Msg>, p: Palette, height: f32) {
 
     let wide = usage_width(s) >= WIDE_CARD
     // Mientras se pliega, el contenido sigue a la vista y se desvanece.
-    let seen = v.spring("uso_ver", if s.usage.ready && s.usage_open { 1.0 } else { 0.0 }, ui.motion.REFLOW)
+    let seen = v.spring("uso_ver", if s.usage.ready && s.usage_open { 1.0 } else { 0.0 }, EVEN)
     let body_st = v.style(ui.Style { opacity: seen })
     v.col("uso", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: height }, max_w: 812.0, gap: 10.0, style: card_st }) { mut v =>
         v.row("cabeza", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 30.0 }, align: .Center, gap: 12.0 }) { mut v =>

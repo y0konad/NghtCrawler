@@ -61,6 +61,15 @@ priv fn act(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Wi
             sessions.handle(mut s, move m, move cmds)
         })
         let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        remeasure(mut w, mut st, mut sh)
+    }
+}
+
+/// Como el ciclo de la ventana: anota los altos y, si cambiaron, dibuja de nuevo.
+priv fn remeasure(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Window) {
+    if sessions.measure(w, mut st) {
+        w.invalidate()
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
     }
 }
 
@@ -71,6 +80,7 @@ priv fn press(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.
             sessions.handle(mut s, move m, move cmds)
         })
         let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        remeasure(mut w, mut st, mut sh)
     }
 }
 
@@ -125,7 +135,7 @@ test "el inicio muestra saludo, modo, totales y workspaces, sin lo que se quitó
         assert st.sessions.len() == 3u64
         assert st.sessions[0].title == "Charla tres"
         assert st.workspaces.len() == 3u64
-        assert scene_has_text(sh, w, "Sesiones Pi")
+        assert scene_has_text(sh, w, "NghtCrawler")
         assert scene_has_text(sh, w, "Inicio")
         assert scene_has_text(sh, w, "Workspaces")
         assert scene_has_text(sh, w, "proj-tres")
@@ -164,13 +174,13 @@ test "un workspace se despliega, abre una charla y vuelve al inicio" {
         let uno = sidebar().child("workspaces").index(2)
         press(mut w, mut st, mut sh, ui.Input.Activate { id: uno.child("head") })
         assert scene_has_text(sh, w, "Charla uno")
-        press(mut w, mut st, mut sh, ui.Input.Activate { id: uno.child("rows").child("2026-12-30T10-00-00-000Z_uno.jsonl") })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: uno.child("rows").child("lista").child("2026-12-30T10-00-00-000Z_uno.jsonl") })
         assert st.open_path.ends_with("uno.jsonl")
         assert scene_has_text(sh, w, "← Inicio")
         assert scene_has_text(sh, w, "Respuesta uno")
         assert !scene_has_text(sh, w, "¿Volvemos a codear?")
         press(mut w, mut st, mut sh, ui.Input.Activate { id: uno.child("head").child("historial") })
-        assert !scene_has_text(sh, w, "Ver 1 más")
+        assert w.rect_of(uno.child("rows")) is .None
         assert st.expanded.len() == 1u64
         press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("thread_view").child("thread_head").child("back") })
         assert sessions.at_home(st)
@@ -288,13 +298,54 @@ test "el modo se elige desde el campo y se pide al empezar el chat" {
         assert st.draft.value == "a"
         assert scene_has_text(sh, w, "No se pudo activar el modo yolo. El mensaje no se envió.")
         press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("live_view").child("composer").child("modo") })
-        let .Some(panel) = w.rect_of(screen("live_view").child("panel").child("modos")) else { assert false; return }
+        let .Some(panel) = w.rect_of(screen("live_view").child("footer").child("panel").child("modos")) else { assert false; return }
         let .Some(field) = w.rect_of(screen("live_view").child("composer")) else { assert false; return }
         assert panel.x == field.x
         assert panel.w == field.w
         assert panel.y + panel.h <= field.y
-        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("live_view").child("panel").child("modos").child("lista").child("super-yolo") })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("live_view").child("footer").child("panel").child("modos").child("lista").child("super-yolo") })
         assert st.live.outbox[st.live.outbox.len() - 1u64].contains("/gentle:mode super-yolo")
+    }
+}
+
+test "al volver a una sesión sigue con su modo, sin pasarlo a las demás" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_volver")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let (one, two) = (st.sessions[0].path.clone(), st.sessions[1].path.clone())
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: one.clone() })
+        act(mut w, mut st, mut sh, sessions.Msg.SetMode { mode: "yolo" })
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        write(mut w, mut st, mut sh, "a")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        engine(mut w, mut st, mut sh, READY.replace("/s/nueva.jsonl", one))
+        engine(mut w, mut st, mut sh, r#"{"type":"extension_ui_request","id":"s","method":"setStatus","statusKey":"gentle:mode","statusText":"Permissions: YOLO"}"#)
+        engine(mut w, mut st, mut sh, r#"{"id":"modo","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#)
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: two })
+        assert st.mode == "normal"
+        act(mut w, mut st, mut sh, sessions.Msg.Home)
+        assert st.mode == "normal"
+        // Con la app cerrada y vuelta a abrir.
+        let again = sessions.state_for_home(home)
+        assert again.mode == "normal"
+        let w2 = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w2.prefer(.Instant)
+        let sh2 = ui.Window.headless(.Dark)
+        let _ = w2.step_with(again, mut sh2, ui.OutlineText {}, sessions.draw)
+        act(mut w2, mut again, mut sh2, sessions.Msg.OpenSession { path: one.clone() })
+        assert again.mode == "yolo"
+        press(mut w2, mut again, mut sh2, ui.Input.Focus { id: sessions.draft_field_id(again) })
+        write(mut w2, mut again, mut sh2, "b")
+        press(mut w2, mut again, mut sh2, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert again.live.want_mode == "yolo"
+        assert again.live.session == one
     }
 }
 
@@ -327,7 +378,7 @@ test "el más del campo abre el selector del sistema y adjunta varios archivos" 
         assert scene_has_text(sh, w, "ventas.xlsx")
         choose(mut w, mut st, mut sh, ["${home}/informe.pdf", "${home}/notas.md"])
         assert st.attached.len() == 3u64
-        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("adjuntos").index(0).index(0).child("quitar") })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("home").child("arriba").child("adjuntos").child("lista").child("archivos 0").child("${home}/informe.pdf").child("quitar") })
         assert st.attached.len() == 2u64
         assert st.attached[0].name == "ventas.xlsx"
         press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
@@ -476,7 +527,10 @@ test "escribir y Enter empieza un chat que se ve en vivo y se detiene con Escape
         assert scene_has_text(sh, w, "reservado")
         engine(mut w, mut st, mut sh, r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hola mundo"}}"#)
         assert scene_has_text(sh, w, "Hola mundo")
-        assert scene_has_text(sh, w, "~ · respondiendo · modelo-a")
+        assert scene_has_text(sh, w, "Respondiendo")
+        assert scene_has_text(sh, w, "~ · modelo a")
+        assert !scene_has_text(sh, w, "VOS")
+        assert scene_has_text(sh, w, "Agente")
         assert st.live.pending.len() == 0u64
         press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
         assert !st.draft_focused
@@ -516,7 +570,12 @@ test "seguir una charla guardada conserva lo anterior y queda a mano en su works
         assert scene_has_text(sh, w, "Pi está respondiendo en otro chat. Esperá a que termine o detenelo.")
         press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("workspaces").index(0).child("head") })
         assert st.expanded.len() == 0u64
-        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("workspaces").index(0).child("rows").child("en_curso") })
+        // Plegado no queda ninguna fila: el chat abierto se ve como un punto en el encabezado.
+        assert w.rect_of(sidebar().child("workspaces").index(0).child("rows")) is .None
+        assert w.rect_of(sidebar().child("workspaces").index(0).child("head").child("vivo")) is .Some(_)
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("workspaces").index(0).child("head") })
+        assert w.rect_of(sidebar().child("workspaces").index(0).child("head").child("vivo")) is .None
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("workspaces").index(0).child("rows").child("lista").child("en_curso") })
         assert st.live_open
     }
 }
@@ -541,7 +600,7 @@ test "un permiso de Pi se muestra y se responde con un clic" {
         assert scene_has_text(sh, w, "¿Ejecutar rm?")
         assert scene_has_text(sh, w, "Bloquear")
         assert scene_has_text(sh, w, "Pi espera tu respuesta")
-        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("live_view").child("footer").child("ask").child("options").index(1) })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("live_view").child("footer").child("pregunta").child("alto").child("ask").child("options").index(1) })
         assert st.live.asks.len() == 0u64
         assert st.live.outbox[st.live.outbox.len() - 1u64] == "{\"type\":\"extension_ui_response\",\"id\":\"p1\",\"value\":\"Bloquear\"}"
     }
@@ -564,9 +623,9 @@ test "el chat muestra el contexto usado y lo olvida al compactar" {
         press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
         engine(mut w, mut st, mut sh, READY)
         engine(mut w, mut st, mut sh, r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hola"}],"usage":{"input":1000,"output":0,"cacheRead":119000,"cacheWrite":0,"totalTokens":120000}}}"#)
-        assert scene_has_text(sh, w, "contexto 120,0k de 250,0k")
+        assert scene_has_text(sh, w, "120,0k de 250,0k")
         engine(mut w, mut st, mut sh, r#"{"type":"compaction_end","reason":"threshold","result":{"summary":"lo anterior","tokensBefore":250100},"aborted":false}"#)
-        assert w.rect_of(screen("topbar").child("context")) is .None
+        assert w.rect_of(screen("topbar").child("datos").child("contexto")) is .None
     }
 }
 
@@ -585,7 +644,7 @@ test "el chat baja solo con el texto nuevo y respeta a quien subió a leer" {
         write(mut w, mut st, mut sh, "a")
         press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
         for i in 0..60u64 {
-            st.live.entries.push(sessions.model.Entry { kind: .Assistant, label: "ASISTENTE", text: "respuesta ${i}" })
+            st.live.entries.push(sessions.model.Entry { kind: .Assistant, label: "Agente", text: "respuesta ${i}" })
         }
         w.invalidate()
         let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
@@ -594,7 +653,7 @@ test "el chat baja solo con el texto nuevo y respeta a quien subió a leer" {
         let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
         assert w.scroll_of(sessions.live_scroll_id()) == end
         let _ = w.eph.scroll_by(sessions.live_scroll_id(), -500.0, end, 0u64)
-        st.live.entries.push(sessions.model.Entry { kind: .Assistant, label: "ASISTENTE", text: "otra" })
+        st.live.entries.push(sessions.model.Entry { kind: .Assistant, label: "Agente", text: "otra" })
         w.invalidate()
         let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
         let later = sessions.follow_end(mut w, end)
@@ -762,7 +821,10 @@ test "el hilo muestra los registros nuevos de Pi" {
         assert scene_has_text(sh, w, "Lo hablado hasta acá")
         assert scene_has_text(sh, w, "NOTA · gentle-jobs.notice")
         assert scene_has_text(sh, w, "Modelo · modelo-b")
-        assert scene_has_text(sh, w, "formato v3 · contexto 193,0k · salida 2,3k · USD 0,42 · 1 compactación")
+        assert scene_has_text(sh, w, "formato v3 · 1 compactación")
+        assert scene_has_text(sh, w, "2,3k")
+        assert scene_has_text(sh, w, "USD 0,42")
+        assert scene_has_text(sh, w, "Gasto")
         assert !scene_has_text(sh, w, "No se muestra")
     }
 }
@@ -858,7 +920,7 @@ test "quitar un workspace no borra sus sesiones y agregarlo de nuevo las trae" {
         w.prefer(.Instant)
         let sh = ui.Window.headless(.Dark)
         let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
-        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("workspaces").index(0).child("rows").child("quitar") })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: sidebar().child("workspaces").index(0).child("rows").child("lista").child("quitar") })
         assert st.workspaces.len() == 2u64
         assert st.sessions.len() == 3u64
         assert sessions.state_for_home(home).folders.len() == 2u64
@@ -1402,5 +1464,347 @@ test "la barra superior no tiene botones y el modo elegido se indica con texto" 
         assert scene_has_text(sh, w, "Activo")
         act(mut w, mut st, mut sh, sessions.Msg.PickMode { mode: "yolo" })
         assert !scene_has_text(sh, w, "Activo")
+    }
+}
+
+priv fn rename_to(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Window, name: str) needs { std.sys.Fs } {
+    press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("topbar").child("heads").child("nombre") })
+    while st.rename_field.value.len > 0u64 && st.renaming {
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Backspace })
+    }
+    write(mut w, mut st, mut sh, name)
+}
+
+test "renombrar una sesión guardada cambia solo su nombre" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_nombre")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let path = st.sessions[0].path.clone()
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: path.clone() })
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: screen("topbar").child("heads").child("nombre") })
+        assert w.focused() == sessions.rename_field_id()
+        assert st.rename_field.value == "Charla tres"
+        // Escape descarta lo escrito y deja la conversación a la vista.
+        write(mut w, mut st, mut sh, "x")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Escape })
+        assert !st.renaming
+        assert st.sessions[0].title == "Charla tres"
+        assert st.open_path == path
+        // Vacío no borra el nombre.
+        rename_to(mut w, mut st, mut sh, " ")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert st.sessions[0].title == "Charla tres"
+        assert st.rename_queue.len() == 0u64
+        // Las teclas de atajo se escriben como texto.
+        rename_to(mut w, mut st, mut sh, "tr nuevo")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        assert !st.renaming
+        assert st.sessions[0].title == "tr nuevo"
+        assert st.sessions[0].prompt == "Charla tres"
+        assert st.rename_queue.len() == 1u64
+        assert st.rename_queue[0].path == path
+        assert st.rename_queue[0].name == "tr nuevo"
+        assert st.entries.len() == 3u64
+        assert !st.live_open
+        assert scene_has_text(sh, w, "tr nuevo")
+        act(mut w, mut st, mut sh, sessions.Msg.RenameEnded { ok: true })
+        assert st.rename_queue.len() == 0u64
+        // La lista se relee y el nombre sigue.
+        act(mut w, mut st, mut sh, sessions.Msg.Refresh)
+        assert st.sessions[0].title == "tr nuevo"
+        // Si no se pudo guardar, vuelve el anterior y se avisa.
+        rename_to(mut w, mut st, mut sh, "otro")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        act(mut w, mut st, mut sh, sessions.Msg.RenameEnded { ok: false })
+        assert st.sessions[0].title == "tr nuevo"
+        assert scene_has_text(sh, w, "No se pudo guardar el nombre de la sesión.")
+    }
+}
+
+test "renombrar el chat abierto se lo pide a Pi y actualiza la barra" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_nombre_vivo")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let path = st.sessions[0].path.clone()
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: path.clone() })
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        write(mut w, mut st, mut sh, "a")
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Enter })
+        engine(mut w, mut st, mut sh, "{\"id\":\"estado\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionFile\":\"${path}\"}}")
+        st.live.outbox = Vec.new<str>()
+        // Salir del campo guarda, como al hacer clic en otra parte.
+        rename_to(mut w, mut st, mut sh, "con \"comillas\"")
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        assert !st.renaming
+        assert st.live.outbox.len() == 1u64
+        assert st.live.outbox[0] == r#"{"type":"set_session_name","name":"con \"comillas\""}"#
+        assert st.rename_queue.len() == 0u64
+        assert st.live.title == "con \"comillas\""
+        assert st.sessions[0].title == "con \"comillas\""
+        assert st.live.pending.len() == 1u64
+        // También llega el nombre que se pone desde Pi.
+        engine(mut w, mut st, mut sh, r#"{"type":"session_info_changed","name":"puesto en Pi"}"#)
+        assert st.live.title == "puesto en Pi"
+        assert st.sessions[0].title == "puesto en Pi"
+        assert scene_has_text(sh, w, "puesto en Pi")
+    }
+}
+
+test "al abrir la app se recuperan los nombres que están lejos del comienzo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_nombres")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        assert st.names_ask
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        let path = st.sessions[0].path.clone()
+        let lines = Vec.new<str>()
+        lines.push("${path}:{\"type\":\"session_info\",\"id\":\"a\",\"name\":\"viejo\"}")
+        lines.push("${path}:{\"type\":\"session_info\",\"id\":\"b\",\"name\":\"uno: dos\"}")
+        lines.push("línea rota")
+        act(mut w, mut st, mut sh, sessions.Msg.NamesFound { lines: move lines })
+        assert st.sessions[0].title == "uno: dos"
+        assert st.sessions[1].title == "Charla dos"
+        assert scene_has_text(sh, w, "uno: dos")
+        act(mut w, mut st, mut sh, sessions.Msg.Refresh)
+        assert st.sessions[0].title == "uno: dos"
+    }
+}
+
+test "el workspace se pliega y se despliega al mismo ritmo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_pliegue")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Full)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        settle(mut w, mut st, mut sh)
+        let card = sidebar().child("workspaces").index(0)
+        let full = height_of(w, card.child("rows"))
+        assert full > 60.0
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: card.child("head") })
+        pass(mut w, mut st, mut sh, 80u64)
+        let closing = height_of(w, card.child("rows"))
+        assert closing > 0.0 && closing < full
+        settle(mut w, mut st, mut sh)
+        assert w.rect_of(card.child("rows")) is .None
+        press(mut w, mut st, mut sh, ui.Input.Activate { id: card.child("head") })
+        pass(mut w, mut st, mut sh, 80u64)
+        let opening = height_of(w, card.child("rows"))
+        assert opening > 0.0 && opening < full
+        let gap = opening - (full - closing)
+        assert gap < 3.0 && gap > -3.0
+        settle(mut w, mut st, mut sh)
+        assert height_of(w, card.child("rows")) == full
+    }
+}
+
+test "un título largo no pisa los datos de consumo, tampoco en una ventana angosta" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_titulo")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        for width in [1180.0f32, 900.0f32] {
+            let st = sessions.state_for_home(home)
+            st.context_limit = 250000u64
+            st.width = width
+            st.live_open = true
+            st.live.phase = .Ready
+            st.live.title = "Revisar por qué la barra lateral no se dobla cuando hay un chat abierto en el workspace"
+            st.live.meta.context_tokens = 195700u64
+            st.live.meta.input_tokens = 193400000u64
+            st.live.meta.output_tokens = 2350000u64
+            st.live.meta.cost_micros = 123420000u64
+            let w = ui.Scene.open<sessions.Msg>(64u64, width, 700.0)
+            w.prefer(.Instant)
+            let sh = ui.Window.headless(.Dark)
+            let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+            let .Some(name) = w.rect_of(screen("topbar").child("heads").child("nombre")) else { assert false; return }
+            let .Some(data) = w.rect_of(screen("topbar").child("datos")) else { assert false; return }
+            assert name.x + name.w <= data.x
+            assert data.x + data.w <= width
+            assert w.rect_of(screen("topbar").child("datos").child("gasto")) is .Some(_)
+            assert w.rect_of(screen("topbar").child("datos").child("entrada")) is .Some(_) == (width > 1000.0)
+        }
+    }
+}
+
+/// Abre un chat en vivo listo para escribir.
+priv fn start_chat(mut w: ui.Scene<sessions.Msg>, mut st: sessions.State, mut sh: ui.Window) needs { std.sys.Fs } {
+    press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+    write(mut w, mut st, mut sh, "hola")
+    act(mut w, mut st, mut sh, sessions.Msg.Submit)
+    engine(mut w, mut st, mut sh, READY)
+}
+
+priv fn top_of(w: ui.Scene<sessions.Msg>, id: ui.Id) -> f32 {
+    let .Some(r) = w.rect_of(id) else { return 0.0 }
+    r.y
+}
+
+test "al cerrar el panel de modos el aviso de arriba baja parejo, sin saltos" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_salto")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Full)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        start_chat(mut w, mut st, mut sh)
+        engine(mut w, mut st, mut sh, r#"{"type":"extension_ui_request","id":"n","method":"notify","message":"Listo"}"#)
+        settle(mut w, mut st, mut sh)
+        let note = screen("live_view").child("footer").child("estado")
+        let rest = top_of(w, note)
+        for round in 0..2u64 {
+            act(mut w, mut st, mut sh, sessions.Msg.ToggleModes)
+            let last = top_of(w, note)
+            let slowest: f32 = 0.0
+            for _ in 0..90u64 {
+                pass(mut w, mut st, mut sh, 10u64)
+                let now = top_of(w, note)
+                // Cerca del final casi no se mueve: un salto ahí es lo que se veía trabado.
+                let gone = if round == 0u64 { rest - now } else { now - rest }
+                let step = if now > last { now - last } else { last - now }
+                if round == 1u64 && gone > -12.0 && step > slowest {
+                    slowest = step
+                }
+                last = now
+            }
+            assert slowest < 3.0
+        }
+        assert top_of(w, note) == rest
+    }
+}
+
+test "el razonamiento se despliega y se pliega de a poco, al mismo ritmo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_pensar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Full)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        act(mut w, mut st, mut sh, sessions.Msg.OpenSession { path: "${home}/.pi/agent/sessions/--home-u-proj--/2027-01-01T10-00-00-000Z_tres.jsonl" })
+        settle(mut w, mut st, mut sh)
+        let body = screen("thread_view").child(st.open_path).index(1).child("line").child("cuerpo")
+        assert height_of(w, body) == 0.0
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleThought { at: 1u64 })
+        pass(mut w, mut st, mut sh, 120u64)
+        let opening = height_of(w, body)
+        settle(mut w, mut st, mut sh)
+        let tall = height_of(w, body)
+        assert opening > 0.0 && opening < tall
+        act(mut w, mut st, mut sh, sessions.Msg.ToggleThought { at: 1u64 })
+        pass(mut w, mut st, mut sh, 120u64)
+        let closing = tall - height_of(w, body)
+        assert closing > opening - 6.0 && closing < opening + 6.0
+        settle(mut w, mut st, mut sh)
+        assert height_of(w, body) == 0.0
+        assert !w.wants_frame()
+    }
+}
+
+test "la pregunta de Pi se abre y se cierra de a poco" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_pregunta")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Full)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        start_chat(mut w, mut st, mut sh)
+        settle(mut w, mut st, mut sh)
+        let ask = screen("live_view").child("footer").child("pregunta")
+        engine(mut w, mut st, mut sh, r#"{"type":"extension_ui_request","id":"p","method":"confirm","title":"¿Borrar?","message":"archivo.txt"}"#)
+        pass(mut w, mut st, mut sh, 120u64)
+        let half = height_of(w, ask)
+        settle(mut w, mut st, mut sh)
+        let tall = height_of(w, ask)
+        assert half > 0.0 && half < tall
+        act(mut w, mut st, mut sh, sessions.Msg.AnswerConfirm { id: "p", yes: true })
+        pass(mut w, mut st, mut sh, 120u64)
+        let closing = height_of(w, ask)
+        assert closing > 0.0 && closing < tall
+        settle(mut w, mut st, mut sh)
+        assert height_of(w, ask) == 0.0
+    }
+}
+
+test "Ctrl+V pega el texto o adjunta la captura, que se ve en el campo y en el mensaje" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("app_pegar")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = td.path().clone()
+        write3(home)?
+        let st = sessions.state_for_home(home)
+        let w = ui.Scene.open<sessions.Msg>(64u64, 1180.0, 900.0)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(st, mut sh, ui.OutlineText {}, sessions.draw)
+        press(mut w, mut st, mut sh, ui.Input.Focus { id: sessions.draft_field_id(st) })
+        press(mut w, mut st, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: 'v' }, mods: ui.Mods { cmd: true } })
+        assert st.paste_ask
+        assert st.draft.value == ""
+        act(mut w, mut st, mut sh, sessions.Msg.PasteText { text: "mirá" })
+        assert st.draft.value == "mirá"
+        let shot = "${home}/captura.png"
+        std.sys.write_text(shot, "x")?
+        act(mut w, mut st, mut sh, sessions.Msg.Captured { path: shot.clone() })
+        assert st.attached.len() == 1u64
+        assert st.photos_ask
+        let thumb = screen("home").child("arriba").child("adjuntos").child("lista").child("fotos 0").child(shot).child("foto")
+        assert width_of(w, thumb) == 72.0
+        act(mut w, mut st, mut sh, sessions.Msg.PhotoLoaded { photo: sessions.Photo { path: shot.clone(), image: ui.ImageId.none(), w: 640.0, h: 320.0 } })
+        assert width_of(w, thumb) == 144.0
+        act(mut w, mut st, mut sh, sessions.Msg.Submit)
+        assert st.live.pending[0] == "mirá\n\nArchivos adjuntos:\n- ${shot}"
+        assert scene_has_text(sh, w, "mirá")
+        assert sessions.wanted_photos(st)[0] == shot
+        let sent = sessions.live_scroll_id().index(0).child("line").child("fotos").index(0).child("foto 0")
+        assert width_of(w, sent) == 320.0
+        assert height_of(w, sent) == 160.0
+        // Una imagen sola va sin globo vacío, y lo que sigue se dibuja igual.
+        engine(mut w, mut st, mut sh, READY)
+        act(mut w, mut st, mut sh, sessions.Msg.Captured { path: shot.clone() })
+        act(mut w, mut st, mut sh, sessions.Msg.Submit)
+        let alone = sessions.live_scroll_id().index(1).child("line")
+        assert height_of(w, alone.child("fotos").index(0).child("foto 0")) == 160.0
+        assert w.rect_of(alone.child("bubble")) is .None
+        assert w.rect_of(sessions.draft_field_id(st)) is .Some(_)
+        act(mut w, mut st, mut sh, sessions.Msg.Captured { path: sessions.NO_CLIPBOARD })
+        assert scene_has_text(sh, w, "No se pudo pegar la imagen: falta instalar wl-clipboard.")
     }
 }

@@ -94,8 +94,8 @@ test "los contadores, costos y plurales se formatean en español" {
 
 test "context_line muestra cuánto falta para compactar" {
     assert sessions.model.context_line(0u64, 250000u64) == ""
-    assert sessions.model.context_line(120000u64, 250000u64) == "contexto 120,0k de 250,0k"
-    assert sessions.model.context_line(120000u64, 0u64) == "contexto 120,0k"
+    assert sessions.model.context_line(120000u64, 250000u64) == "120,0k de 250,0k"
+    assert sessions.model.context_line(120000u64, 0u64) == "120,0k"
 }
 
 test "meta_line omite lo que la sesión no registró" {
@@ -107,7 +107,15 @@ test "meta_line omite lo que la sesión no registró" {
         context_tokens: 193041u64
         compactions: 2u64
     }
-    assert sessions.model.meta_line(meta) == "formato v3 · bifurcada · razonamiento medium · contexto 193,0k · 2 compactaciones"
+    assert sessions.model.meta_line(meta) == "formato v3 · bifurcada · razonamiento medium · 2 compactaciones"
+}
+
+test "model_name deja el nombre sin proveedor ni fecha" {
+    assert sessions.model.model_name("deepseek-ai/DeepSeek-V4.1-Flash-1214") == "DeepSeek V4.1 Flash"
+    assert sessions.model.model_name("claude-opus-5-6") == "claude opus 5 6"
+    assert sessions.model.model_name("modelo-20261231") == "modelo"
+    assert sessions.model.model_name("1214") == "1214"
+    assert sessions.model.model_name("") == ""
 }
 
 test "plan_line resume la lista de tareas" {

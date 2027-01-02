@@ -19,3 +19,19 @@ test "sin archivo, con datos dañados o valores desconocidos se usan los de fáb
         assert !p.thoughts
     }
 }
+
+test "el modo de cada sesión se guarda, se lee y se reemplaza" {
+    let list = Vec.new<sessions.prefs.SessionMode>()
+    assert sessions.prefs.remember_mode(mut list, "/s/a.jsonl", "yolo", "normal")
+    assert !sessions.prefs.remember_mode(mut list, "/s/a.jsonl", "yolo", "normal")
+    // El modo de fábrica no ocupa lugar si la sesión nunca tuvo otro.
+    assert !sessions.prefs.remember_mode(mut list, "/s/b.jsonl", "normal", "normal")
+    assert sessions.prefs.remember_mode(mut list, "/s/c.jsonl", "auto", "normal")
+    let back = sessions.prefs.parse_modes(sessions.prefs.modes_text(list).concat("{rota\n"))
+    assert back.len() == 2u64
+    assert sessions.prefs.mode_of(back, "/s/a.jsonl", "normal") == "yolo"
+    assert sessions.prefs.mode_of(back, "/s/b.jsonl", "normal") == "normal"
+    assert sessions.prefs.remember_mode(mut back, "/s/a.jsonl", "normal", "normal")
+    assert sessions.prefs.mode_of(back, "/s/a.jsonl", "auto") == "normal"
+    assert back.len() == 2u64
+}

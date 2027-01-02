@@ -76,3 +76,70 @@ pub fn effort_note(effort: str) -> str {
         "La mejor calidad por lo que cuesta. Recomendado."
     }
 }
+
+/// Modo de permisos con el que quedó una sesión. Gentle no lo guarda: sin esto, al volver
+/// arrancaría con el modo por defecto.
+pub struct SessionMode {
+    pub session: str
+    pub mode: str
+}
+
+const MODES_MAX: u64 = 500u64
+
+pub fn mode_of(list: Vec<SessionMode>, session: str, fallback: str) -> str {
+    for m in list {
+        if m.session == session {
+            return m.mode.clone()
+        }
+    }
+    fallback.clone()
+}
+
+/// Anota el modo de una sesión. Devuelve si hay algo nuevo que guardar.
+pub fn remember_mode(mut list: Vec<SessionMode>, session: str, mode: str, fallback: str) -> bool {
+    if mode_of(list, session, fallback) == mode {
+        return false
+    }
+    // La más reciente va al final; al llegar al tope se olvida la más vieja.
+    let kept = Vec.new<SessionMode>()
+    for m in list {
+        if m.session != session {
+            kept.push(m.clone())
+        }
+    }
+    kept.push(SessionMode { session: session.clone(), mode: mode.clone() })
+    let out = Vec.new<SessionMode>()
+    let skip = if kept.len() > MODES_MAX { kept.len() - MODES_MAX } else { 0u64 }
+    for i in skip..kept.len() {
+        out.push(kept[i].clone())
+    }
+    list = move out
+    true
+}
+
+/// Una línea JSON por sesión; las dañadas se ignoran.
+pub fn parse_modes(text: str) -> Vec<SessionMode> {
+    let out = Vec.new<SessionMode>()
+    for line in text.lines() {
+        let _ = try {
+            let c = std.json.Cursor.new(std.bytes.of_str(line))
+            let session = c.str_or("sesion", "")?
+            let mode = c.str_or("modo", "")?
+            if session.len > 0u64 && mode.len > 0u64 {
+                out.push(SessionMode { session, mode })
+            }
+            true
+        } catch { std.json.Bad { .. } => false }
+    }
+    out
+}
+
+pub fn modes_text(list: Vec<SessionMode>) -> str {
+    let out = ""
+    for m in list {
+        let session = std.json.encode<str>(m.session)
+        let mode = std.json.encode<str>(m.mode)
+        out.push("{\"sesion\":${session},\"modo\":${mode}}\n")
+    }
+    out
+}

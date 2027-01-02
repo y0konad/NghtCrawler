@@ -39,6 +39,8 @@ pub struct Live {
     pub cwd: str = ""
     pub session: str = ""
     pub title: str = ""
+    /// Nombre que confirmó Pi; vacío si la sesión sigue con su primer mensaje.
+    pub named: str = ""
     pub entries: Vec<sessions.model.Entry> = Vec.new<sessions.model.Entry>()
     pub meta: sessions.model.ThreadMeta = sessions.model.ThreadMeta {}
     /// Respuesta y razonamiento que todavía están llegando.
@@ -46,12 +48,19 @@ pub struct Live {
     pub thought: str = ""
     /// Qué está haciendo Pi ahora: la herramienta en curso o una compactación.
     pub activity: str = ""
+    /// Pi también compacta antes de responder, todavía en reposo; cerrarlo ahí perdería el mensaje.
+    pub compacting: bool = false
     pub notice: str = ""
     pub error: str = ""
     /// Modo de permisos que informó Gentle por última vez.
     pub mode: str = ""
     /// Modo pedido que Gentle todavía no confirmó.
     pub want_mode: str = ""
+    /// Modo de laboratorio activo, `ctf` o `box`; vacío si no hay.
+    pub lab: str = ""
+    /// Último comando de modo enviado, y si todavía falta su respuesta.
+    pub mode_sent: str = ""
+    pub mode_busy: bool = false
     /// Texto que no llegó a enviarse y debe volver al campo.
     pub returned: str = ""
     pub asks: Vec<Ask> = Vec.new<Ask>()
@@ -64,7 +73,7 @@ pub struct Live {
 }
 
 pub fn is_busy(l: Live) -> bool {
-    l.phase == Phase.Starting || l.phase == Phase.Running
+    l.phase == Phase.Starting || l.phase == Phase.Running || l.compacting
 }
 
 priv fn quoted(s: str) -> str {
@@ -79,9 +88,33 @@ priv fn prompt_line(text: str, images: str) -> str {
     "{\"id\":\"mensaje\",\"type\":\"prompt\",\"message\":${body},\"streamingBehavior\":\"steer\"${extra}}"
 }
 
-/// Cambia el modo con el comando de Gentle: es inmediato aunque Pi esté respondiendo.
-priv fn mode_line(mode: str) -> str {
-    "{\"id\":\"modo\",\"type\":\"prompt\",\"message\":\"/gentle:mode ${mode}\"}"
+/// Modos de laboratorio: son extensiones propias del usuario en Pi (`/ctf` y `/box`). Cargan su
+/// metodología y activan Super Yolo.
+pub fn is_lab(mode: str) -> bool {
+    mode == "ctf" || mode == "box"
+}
+
+/// Modo vigente: el de laboratorio, si hay uno, o el de permisos de Gentle.
+pub fn shown_mode(l: Live) -> str {
+    if l.lab.len > 0u64 { l.lab.clone() } else { l.mode.clone() }
+}
+
+/// Próximo comando para llegar a `want`. Son inmediatos aunque Pi esté respondiendo.
+priv fn mode_step(l: Live, want: str) -> str {
+    if l.lab.len > 0u64 && l.lab != want {
+        "/${l.lab} off"
+    } else if is_lab(want) {
+        "/${want}"
+    } else {
+        "/gentle:mode ${want}"
+    }
+}
+
+/// De a uno: `/ctf off` restaura el modo anterior y pisaría al que se pida a la vez.
+priv fn send_mode(mut l: Live, command: str) {
+    l.mode_busy = true
+    l.mode_sent = command.clone()
+    l.outbox.push("{\"id\":\"modo\",\"type\":\"prompt\",\"message\":\"${command}\"}")
 }
 
 /// Abre un chat y deja `text` esperando a que Pi termine de arrancar. Con `mode`, el mensaje no
@@ -123,8 +156,24 @@ pub fn send(mut l: Live, text: str, images: str) {
 pub fn set_mode(mut l: Live, mode: str) {
     l.want_mode = mode.clone()
     if l.phase == Phase.Ready || l.phase == Phase.Running {
-        l.outbox.push(mode_line(mode))
+        if !l.mode_busy {
+            let step = mode_step(l, mode)
+            send_mode(mut l, step)
+        }
     }
+}
+
+/// Le pide a Pi que guarde el nombre de la sesión abierta. `false` si Pi no está corriendo.
+pub fn rename(mut l: Live, name: str) -> bool {
+    if l.phase == Phase.Off || l.phase == Phase.Failed {
+        return false
+    }
+    l.outbox.push("{\"type\":\"set_session_name\",\"name\":${quoted(name)}}")
+    true
+}
+
+priv fn is_mode_notice(text: str) -> bool {
+    text.starts_with(MODE_PREFIX) || text == "CTF ON" || text == "CTF OFF" || text == "BOX ON" || text == "BOX OFF"
 }
 
 /// Cambia el nivel de razonamiento del chat abierto, desde la próxima respuesta.
@@ -208,7 +257,7 @@ priv fn keep_partial(mut l: Live) {
         l.entries.push(sessions.model.Entry { kind: .Thinking, label: "RAZONAMIENTO", text: l.thought.clone() })
     }
     if l.text.trim().len > 0u64 {
-        l.entries.push(sessions.model.Entry { kind: .Assistant, label: "ASISTENTE", text: l.text.clone() })
+        l.entries.push(sessions.model.Entry { kind: .Assistant, label: "Agente", text: l.text.clone() })
     }
     l.thought = ""
     l.text = ""
@@ -222,6 +271,7 @@ pub fn ended(mut l: Live, detail: str) {
     }
     l.phase = Phase.Failed
     l.activity = ""
+    l.compacting = false
     l.asks = Vec.new<Ask>()
     l.outbox = Vec.new<str>()
     l.queued = Vec.new<str>()
@@ -266,8 +316,10 @@ priv fn feed_line(mut l: Live, line: str) fails { std.json.Bad } {
         l.activity = ""
     } else if ty == "compaction_start" {
         l.activity = "Compactando el contexto"
+        l.compacting = true
     } else if ty == "compaction_end" {
         l.activity = ""
+        l.compacting = false
         sessions.parse.append_compaction(c, mut l.entries, mut l.meta)?
     } else if ty == "auto_retry_start" {
         let detail = c.str_or("errorMessage", "")?
@@ -278,6 +330,7 @@ priv fn feed_line(mut l: Live, line: str) fails { std.json.Bad } {
         let name = c.str_or("name", "")?
         if name.trim().len > 0u64 {
             l.title = sessions.model.short_title(name)
+            l.named = l.title.clone()
         }
     } else if ty == "thinking_level_changed" {
         l.meta.thinking = c.str_or("level", "")?
@@ -339,8 +392,13 @@ priv fn feed_response(mut l: Live, c: std.json.Cursor) fails { std.json.Bad } {
             .None => ()
         }
         if l.phase == Phase.Starting {
+            if is_lab(l.want_mode) && l.lab == l.want_mode {
+                // Pi ya lo restauró al reabrir la sesión.
+                l.want_mode = ""
+            }
             if l.want_mode.len > 0u64 {
-                l.outbox.push(mode_line(l.want_mode))
+                let step = mode_step(l, l.want_mode)
+                send_mode(mut l, step)
             } else {
                 release(mut l)
             }
@@ -362,27 +420,25 @@ priv fn release(mut l: Live) {
     l.queued = Vec.new<str>()
 }
 
-/// Gentle terminó de procesar el cambio de modo; el modo vigente ya llegó en `gentle:mode`.
+/// Terminó un paso del cambio de modo; lo que quedó vigente ya llegó por `setStatus`.
 priv fn mode_answered(mut l: Live, failure: str) {
+    l.mode_busy = false
     if l.want_mode.len == 0u64 {
         return
     }
-    let done = failure.len == 0u64 && l.mode == l.want_mode
     let wanted = l.want_mode.clone()
-    if done {
+    if failure.len == 0u64 && shown_mode(l) == wanted {
         l.want_mode = ""
         if l.phase == Phase.Starting {
             release(mut l)
         }
         return
     }
-    if failure.len == 0u64 && l.phase != Phase.Starting {
-        // Dos cambios seguidos: esta respuesta es del primero y falta la del último.
-        for line in l.outbox {
-            if line == mode_line(wanted) {
-                return
-            }
-        }
+    // Salir de CTF o Box es un paso previo, y pudo pedirse otro modo mientras tanto.
+    let next = mode_step(l, wanted)
+    if failure.len == 0u64 && next != l.mode_sent {
+        send_mode(mut l, next)
+        return
     }
     l.want_mode = ""
     l.error = "No se pudo activar el modo ${wanted}."
@@ -418,10 +474,24 @@ priv fn feed_ui(mut l: Live, c: std.json.Cursor) fails { std.json.Bad } {
             options: move options
         })
     } else if method == "notify" {
-        l.notice = sessions.model.clean(c.str_or("message", "")?, 300u64)
+        let text = c.str_or("message", "")?
+        // El modo ya se ve en su botón.
+        if !is_mode_notice(text) {
+            l.notice = sessions.model.notice_line(text)
+        }
     } else if method == "setStatus" {
-        if c.str_or("statusKey", "")? == "gentle:mode" {
-            let text = c.str_or("statusText", "")?
+        let key = c.str_or("statusKey", "")?
+        let text = c.str_or("statusText", "")?
+        for lab in ["ctf", "box"] {
+            if key == "pi:${lab}" {
+                if text.len > 0u64 {
+                    l.lab = lab.clone()
+                } else if l.lab == lab {
+                    l.lab = ""
+                }
+            }
+        }
+        if key == "gentle:mode" {
             if text.starts_with(MODE_PREFIX) {
                 l.mode = sessions.model.fold(text[MODE_PREFIX.len..text.len].clone())
             }

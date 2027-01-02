@@ -19,6 +19,8 @@ pub struct Entry {
     pub kind: EntryKind
     pub label: str
     pub text: str
+    /// Rutas de las imágenes que envió el usuario.
+    pub photos: Vec<str> = Vec.new<str>()
 }
 
 pub struct SessionInfo {
@@ -44,6 +46,8 @@ pub struct ThreadMeta {
     pub thinking: str = ""
     pub plan: str = ""
     pub context_tokens: u64 = 0u64
+    /// Entrada acumulada, con la que salió de la caché.
+    pub input_tokens: u64 = 0u64
     pub output_tokens: u64 = 0u64
     pub cost_micros: u64 = 0u64
     pub compactions: u64 = 0u64
@@ -404,11 +408,43 @@ pub fn context_line(tokens: u64, limit: u64) -> str {
     if tokens == 0u64 {
         return ""
     }
-    let used = "contexto ${format_count(tokens)}"
+    let used = format_count(tokens)
     if limit == 0u64 { used } else { "${used} de ${format_count(limit)}" }
 }
 
-/// Línea de metadatos del hilo abierto. Omite lo que la sesión no registró.
+/// Nombre legible de un modelo: sin proveedor ni fecha de versión.
+pub fn model_name(id: str) -> str {
+    let parts = basename(id).split("-")
+    let n = parts.len()
+    if n > 1u64 && parts[n - 1u64].len >= 4u64 && (std.text.parse_u64(parts[n - 1u64]) ?? 0u64) > 0u64 {
+        n -= 1u64
+    }
+    let kept = Vec.new<str>()
+    for i in 0..n {
+        kept.push(parts[i].clone())
+    }
+    std.text.join(kept, " ")
+}
+
+const WORKED: str = "* Worked for "
+
+/// Aviso de una extensión. El de Gentle al terminar cada respuesta llega en inglés.
+pub fn notice_line(text: str) -> str {
+    let line = clean(text, 300u64)
+    if !line.starts_with(WORKED) || !line.ends_with(" tok/s") {
+        return line
+    }
+    let body = line[WORKED.len..line.len - 6u64].clone()
+    let parts = body.split("s · ")
+    if parts.len() != 2u64 {
+        return line
+    }
+    let pace = std.text.join(parts[1u64].split("."), ",")
+    "Respondió en ${parts[0u64]} s · ${pace} tokens por segundo"
+}
+
+/// Línea de metadatos del hilo abierto. Omite lo que la sesión no registró; el consumo va en la
+/// barra superior.
 pub fn meta_line(meta: ThreadMeta) -> str {
     let parts = Vec.new<str>()
     if meta.version > 0u64 {
@@ -419,17 +455,6 @@ pub fn meta_line(meta: ThreadMeta) -> str {
     }
     if meta.thinking.len > 0u64 {
         parts.push("razonamiento ${meta.thinking}")
-    }
-    let context = context_line(meta.context_tokens, 0u64)
-    if context.len > 0u64 {
-        parts.push(context)
-    }
-    if meta.output_tokens > 0u64 {
-        parts.push("salida ${format_count(meta.output_tokens)}")
-    }
-    let cost = format_cost(meta.cost_micros)
-    if cost.len > 0u64 {
-        parts.push(cost)
     }
     if meta.compactions > 0u64 {
         parts.push(counted(meta.compactions, "compactación", "compactaciones"))

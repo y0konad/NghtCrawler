@@ -1,0 +1,155 @@
+/// Nombre de las sesiones: edición en la barra superior, guardado y nombres ya existentes.
+///
+/// El nombre es una línea `session_info` que Pi agrega al final de la sesión. No cambia la
+/// conversación ni llega al modelo. Con el chat abierto lo guarda ese Pi; si no, `pi/nombre.mjs`.
+namespace sessions
+
+/// Nombre que falta guardar en una sesión sin chat abierto.
+pub struct Rename {
+    pub path: str
+    pub name: str
+    /// Para volver atrás si no se pudo guardar.
+    pub before: str
+}
+
+pub fn rename_field_id() -> ui.Id {
+    ui.key("root").child("body").child("main").child("topbar").child("heads").child("nombre").child("q")
+}
+
+priv fn rename_changed(move change: ui.FieldChange) -> Msg {
+    Msg.RenameChanged { change: move change }
+}
+
+priv fn shown_title(s: State) -> str {
+    if s.live_open {
+        return s.live.title.clone()
+    }
+    let at = opened_index(s)
+    if at < s.sessions.len() { s.sessions[at].title.clone() } else { "" }
+}
+
+priv fn start_rename(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if at_home(s) {
+        return
+    }
+    close_panels(mut s)
+    s.draft_focused = false
+    s.draft_error = ""
+    s.renaming = true
+    s.rename_live = s.live_open
+    s.rename_path = if s.live_open { s.live.session.clone() } else { s.open_path.clone() }
+    s.rename_before = shown_title(s)
+    s.rename_field.set(s.rename_before)
+    cmds.focus(rename_field_id())
+}
+
+/// Guarda lo escrito. Vacío o sin cambios no hace nada.
+priv fn save_rename(mut s: State) {
+    if !s.renaming {
+        return
+    }
+    s.renaming = false
+    let name = sessions.model.short_title(s.rename_field.value)
+    if name.len == 0u64 || name == s.rename_before {
+        return
+    }
+    if s.rename_live {
+        // La sesión pudo recibir su archivo mientras se escribía el nombre.
+        s.rename_path = s.live.session.clone()
+        s.live.title = name.clone()
+        if sessions.chat.rename(mut s.live, name) {
+            apply_name(mut s, s.rename_path.clone(), name)
+            return
+        }
+    }
+    if s.rename_path.len == 0u64 {
+        return
+    }
+    let path = s.rename_path.clone()
+    s.rename_queue.push(Rename { path: path.clone(), name: name.clone(), before: s.rename_before.clone() })
+    apply_name(mut s, path, name)
+}
+
+/// Muestra el nombre en todas partes sin esperar a releer el archivo.
+priv fn apply_name(mut s: State, path: str, name: str) {
+    if path.len == 0u64 {
+        return
+    }
+    match s.head_cache.lookup(path) {
+        .Some(info) => { s.head_cache.insert(path.clone(), sessions.model.with_name(info.clone(), name)) }
+        .None => ()
+    }
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].path == path {
+            s.sessions[i] = sessions.model.with_name(s.sessions[i].clone(), name)
+        }
+    }
+    if s.loaded_path == path {
+        s.meta.name = name.clone()
+    }
+    if s.live.session == path {
+        s.live.title = name.clone()
+    }
+}
+
+/// Terminó de guardarse el primero de la cola.
+priv fn rename_ended(mut s: State, ok: bool) {
+    if s.rename_queue.len() == 0u64 {
+        return
+    }
+    let rest = Vec.new<Rename>()
+    for i in 1..s.rename_queue.len() {
+        rest.push(s.rename_queue[i].clone())
+    }
+    let first = s.rename_queue[0].clone()
+    s.rename_queue = move rest
+    if !ok {
+        apply_name(mut s, first.path, first.before)
+        s.draft_error = "No se pudo guardar el nombre de la sesión."
+    }
+}
+
+/// Lleva a la lista el nombre que confirmó el chat abierto.
+priv fn sync_live_name(mut s: State) {
+    if s.live.named.len > 0u64 {
+        let (path, name) = (s.live.session.clone(), s.live.named.clone())
+        apply_name(mut s, path, name)
+    }
+}
+
+/// Busca los nombres de todas las sesiones. Al listar solo se lee el comienzo de cada archivo, y el
+/// nombre puede estar mucho más adelante.
+pub fn find_names_args(home: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    for a in ["-rHs", "--include=*.jsonl", "^{\"type\":\"session_info\""] {
+        args.push(a.clone())
+    }
+    args.push(sessions.model.join_path(home, ".pi/agent/sessions"))
+    args.push(sessions.model.join_path(home, ".pi/agent/gentle-agents/sessions"))
+    args
+}
+
+/// Lee una línea `ruta:{...}` de `find_names_args`.
+pub fn parse_found_name(line: str) -> Option<(str, str)> {
+    let parts = line.split(".jsonl:{")
+    if parts.len() < 2u64 {
+        return Option.None
+    }
+    let path = "${parts[0u64]}.jsonl"
+    match sessions.parse.head_name(line[path.len + 1u64..line.len].clone()) {
+        .Some(name) => Option.Some((path, name))
+        .None => Option.None
+    }
+}
+
+priv fn names_found(mut s: State, lines: Vec<str>) {
+    for line in lines {
+        match parse_found_name(line) {
+            .Some(found) => {
+                let (path, name) = move found
+                apply_name(mut s, path, name)
+            }
+            .None => ()
+        }
+    }
+}

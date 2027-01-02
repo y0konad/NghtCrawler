@@ -1,0 +1,300 @@
+/// Imágenes que se ven en la app: las que se van a enviar, en el campo, y las que ya se enviaron,
+/// en la conversación. Las achica ImageMagick en otro proceso; sin él queda un cuadro con el nombre.
+namespace sessions
+
+/// Imágenes cargadas a la vez; la ventana admite 256.
+const PHOTOS_MAX: u64 = 60u64
+/// Píxeles de las dos versiones achicadas, la de la conversación y la del campo: el doble de lo que se
+/// ve. Una sola no alcanza: al dibujarla mucho más chica se ve dentada.
+const PHOTO_PX_W: u64 = 640u64
+const PHOTO_PX_H: u64 = 440u64
+const THUMB_PX_W: u64 = 300u64
+const THUMB_PX_H: u64 = 144u64
+
+/// Lugar que ocupa una imagen en el campo y en la conversación.
+const THUMB_W: f32 = 150.0
+const THUMB_H: f32 = 72.0
+const PICTURE_W: f32 = 320.0
+const PICTURE_H: f32 = 220.0
+
+/// Imagen cargada. Con `w` en cero no se pudo leer.
+pub struct Photo {
+    pub path: str
+    pub image: ui.ImageId
+    pub thumb: ui.ImageId = ui.ImageId.none()
+    pub w: f32
+    pub h: f32
+}
+
+/// Línea que informa que falta el programa que lee el portapapeles.
+pub const NO_CLIPBOARD: str = "sin-portapapeles"
+
+/// Argumentos de `sh` para achicar `path`. Informa `ancho alto ancho alto archivo`: las medidas de las dos
+/// versiones y dónde quedaron sus píxeles RGBA, una detrás de la otra. El formato sale del contenido, y solo se aceptan los cuatro que también acepta Pi.
+pub fn shrink_args(path: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("-c")
+    args.push(r#"exec 2>/dev/null
+case "$(file -b --mime-type - < "$1")" in
+image/png) t=png ;; image/jpeg) t=jpeg ;; image/webp) t=webp ;; image/gif) t=gif ;; *) exit 1 ;;
+esac
+out=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/sesiones-pi.XXXXXX") || exit 1
+size=$(magick "$t:-[0]" -auto-orient -thumbnail "$2" -depth 8 -write "rgba:$out" -format '%w %h ' -write info:- -thumbnail "$3" -write "rgba:$out.b" -format '%w %h' info:- < "$1") && cat "$out.b" >> "$out" && echo "$size $out" || rm -f "$out"
+rm -f "$out.b""#)
+    args.push("sh")
+    args.push(path.clone())
+    args.push("${PHOTO_PX_W}x${PHOTO_PX_H}>")
+    args.push("${THUMB_PX_W}x${THUMB_PX_H}>")
+    args
+}
+
+/// Argumentos de `sh` para guardar en `dir` la imagen del portapapeles. Informa su ruta, o nada si
+/// no hay una imagen.
+pub fn capture_args(dir: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    args.push("-c")
+    args.push(r#"command -v wl-paste >/dev/null || { echo "$2"; exit; }
+kinds=$(wl-paste -l 2>/dev/null)
+for t in png jpeg webp gif; do
+  if printf '%s\n' "$kinds" | grep -qx "image/$t"; then
+    mkdir -p "$1" && f="$1/captura-$(date +%Y%m%d-%H%M%S-%3N).$t" && wl-paste -t "image/$t" > "$f" && echo "$f"
+    exit
+  fi
+done"#)
+    args.push("sh")
+    args.push(dir.clone())
+    args.push(NO_CLIPBOARD.clone())
+    args
+}
+
+/// Lee lo que informa `shrink_args`.
+pub fn parse_shrunk(line: str) -> Option<(u64, u64, u64, u64, str)> {
+    let parts = line.split(" ")
+    if parts.len() < 5u64 {
+        return Option.None
+    }
+    let size = Vec.new<u64>()
+    let skip = 0u64
+    for i in 0..4u64 {
+        size.push(std.text.parse_u64(parts[i]) ?? 0u64)
+        skip += parts[i].len + 1u64
+        if size[i] == 0u64 {
+            return Option.None
+        }
+    }
+    if size[0u64] > PHOTO_PX_W || size[1u64] > PHOTO_PX_H || size[2u64] > THUMB_PX_W || size[3u64] > THUMB_PX_H {
+        return Option.None
+    }
+    Option.Some((size[0u64], size[1u64], size[2u64], size[3u64], line[skip..line.len].clone()))
+}
+
+/// Tamaño con el que entra en `most_w` por `most_h` sin deformarse ni agrandarse.
+pub fn fit_photo(w: f32, h: f32, most_w: f32, most_h: f32) -> (f32, f32) {
+    if w <= 0.0 || h <= 0.0 {
+        return (most_h, most_h)
+    }
+    let by_w = most_w / w
+    let by_h = most_h / h
+    let near = if by_w < by_h { by_w } else { by_h }
+    let k = if near > 1.0 { 1.0 } else { near }
+    (w * k, h * k)
+}
+
+priv fn photo_at(s: State, path: str) -> Option<u64> {
+    for i in 0..s.photos.len() {
+        if s.photos[i].path == path {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// Imágenes que se pueden llegar a ver ahora, primero las del campo y después de la más nueva a la
+/// más vieja de la conversación.
+pub fn wanted_photos(s: State) -> Vec<str> {
+    let out = Vec.new<str>()
+    for f in s.attached {
+        if f.kind == sessions.files.Kind.Image && !contains(out, f.path) {
+            out.push(f.path.clone())
+        }
+    }
+    let list = if s.live_open { s.live.entries } else { s.entries }
+    if s.live_open {
+        for text in s.live.pending {
+            let (_, more) = sessions.files.split_photos(text)
+            for path in more {
+                if !contains(out, path) {
+                    out.push(path.clone())
+                }
+            }
+        }
+    }
+    let i = if s.live_open || s.open_path.len > 0u64 { list.len() } else { 0u64 }
+    while i > 0u64 && out.len() < PHOTOS_MAX {
+        i -= 1u64
+        for path in list[i].photos {
+            if !contains(out, path) {
+                out.push(path.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Ancho y alto con los que se dibuja la imagen `path`.
+priv fn photo_size(s: State, path: str, most_w: f32, most_h: f32) -> (f32, f32) {
+    match photo_at(s, path) {
+        .Some(i) => fit_photo(s.photos[i].w, s.photos[i].h, most_w, most_h)
+        .None => (most_h, most_h)
+    }
+}
+
+/// Imagen con esquinas redondeadas. Mientras se carga ocupa un cuadro, y crece de a poco hasta su
+/// forma cuando llega.
+priv fn draw_photo(s: State, mut v: ui.View<Msg>, key: str, path: str, most_w: f32, most_h: f32, p: Palette) {
+    let (iw, ih) = photo_size(s, path, most_w, most_h)
+    let least = 44.0f32
+    let w = v.spring("ancho ${key}", if iw < least { least } else { iw }, EVEN)
+    let h = v.spring("alto ${key}", if ih < least { least } else { ih }, EVEN)
+    let box_st = v.style(ui.Style { bg: .Some(p.sidebar), radius: 12.0, clip_children: true, fade_enter: true, fade_exit: true })
+    let image_st = v.style(ui.Style { fade_enter: true })
+    let name_st = v.style(ui.Style { color: .Some(p.muted), font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Center), clip_children: true })
+    v.col(key, ui.Box { w: ui.Sizing.Fixed { pt: w }, h: ui.Sizing.Fixed { pt: h }, align: .Center, justify: .Center, gap: 4.0, style: box_st }) { mut v =>
+        let at = photo_at(s, path)
+        let shown = false
+        match at {
+            .Some(i) => {
+                let image = if most_h <= THUMB_H { s.photos[i].thumb } else { s.photos[i].image }
+                if !image.is_none() {
+                    shown = true
+                    v.image_styled("foto", ui.Size { w: iw, h: ih }, image, image_st)
+                }
+            }
+            .None => ()
+        }
+        if !shown {
+            icon(mut v, "ic", Glyph.Picture, 18.0, p.muted)
+            if at is .Some(_) {
+                v.text_box("nombre", sessions.model.truncate_chars(sessions.model.basename(path), 14u64), .Fill, ui.Sizing.Fixed { pt: 14.0 }, name_st)
+            }
+        }
+    }
+}
+
+/// Imágenes de un mensaje, de a dos por renglón, contra el lado del usuario.
+priv fn draw_pictures(s: State, mut v: ui.View<Msg>, photos: Vec<str>, p: Palette) {
+    v.col("fotos", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .End }) { mut v =>
+        let at = 0u64
+        while at < photos.len() {
+            let to = if at + 2u64 > photos.len() { photos.len() } else { at + 2u64 }
+            v.row_ix(at, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .End }) { mut v =>
+                for i in at..to {
+                    draw_photo(s, mut v, "foto ${i}", photos[i], PICTURE_W, PICTURE_H, p)
+                }
+            }
+            at = to
+        }
+    }
+}
+
+priv fn captures_dir(home: str) -> str {
+    sessions.model.join_path(home, ".local/share/sesiones-pi/capturas")
+}
+
+/// Carga de a una las imágenes que hacen falta y suelta las que ya no se ven.
+priv fn pump_photos(mut eng: sessions.engine.Engine, mut s: State, mut sh: ui.Window) -> Option<Msg> needs { std.sys.Process, std.sys.Fs, ui.WindowHost } {
+    if s.photos_ask {
+        s.photos_ask = false
+        let wanted = wanted_photos(s)
+        let kept = Vec.new<Photo>()
+        for f in s.photos {
+            if contains(wanted, f.path) {
+                kept.push(f.clone())
+            } else {
+                sh.release_image(f.image)
+                sh.release_image(f.thumb)
+            }
+        }
+        s.photos = move kept
+        let queue = Vec.new<str>()
+        for path in wanted {
+            if photo_at(s, path) is .None {
+                queue.push(path.clone())
+            }
+        }
+        s.photo_queue = move queue
+    }
+    if !eng.running() {
+        if s.photo_queue.len() == 0u64 {
+            return Option.None
+        }
+        s.photo_loading = s.photo_queue[0u64].clone()
+        if !eng.run("sh", shrink_args(s.photo_loading)) {
+            return Option.Some(Msg.PhotoLoaded { photo: Photo { path: s.photo_loading.clone(), image: ui.ImageId.none(), w: 0.0, h: 0.0 } })
+        }
+    }
+    let got = eng.poll()
+    if !got.ended {
+        if got.lines.len() == 0u64 {
+            return Option.None
+        }
+        eng.stop()
+    }
+    let photo = Photo { path: s.photo_loading.clone(), image: ui.ImageId.none(), w: 0.0, h: 0.0 }
+    if got.lines.len() > 0u64 {
+        match parse_shrunk(got.lines[0u64]) {
+            .Some((w, h, tw, th, file)) => {
+                let rgba: Vec<u8> = std.sys.Fs.read(file) ?? Vec.new<u8>()
+                let _ = try {
+                    std.sys.Fs.remove(file)?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                let cut = w * h * 4u64
+                if rgba.len() == cut + tw * th * 4u64 {
+                    photo.image = sh.upload_image(rgba[0u64..cut], w, h)
+                    photo.thumb = sh.upload_image(rgba[cut..rgba.len()], tw, th)
+                    photo.w = w.to_f32()
+                    photo.h = h.to_f32()
+                }
+            }
+            .None => ()
+        }
+    }
+    Option.Some(Msg.PhotoLoaded { photo: move photo })
+}
+
+/// Anota la imagen cargada y la saca de la cola.
+priv fn photo_loaded(mut s: State, move photo: Photo) {
+    let rest = Vec.new<str>()
+    for path in s.photo_queue {
+        if path != photo.path {
+            rest.push(path.clone())
+        }
+    }
+    s.photo_queue = move rest
+    if photo_at(s, photo.path) is .None {
+        s.photos.push(move photo)
+    }
+    // Pudo dejar de hacer falta mientras se cargaba.
+    s.photos_ask = true
+}
+
+/// Pega lo copiado: el texto en el campo o, si no hay, la imagen como adjunto. Con texto e imagen a la
+/// vez, como al copiar celdas de una planilla, vale el texto.
+priv fn pump_paste(mut eng: sessions.engine.Engine, mut s: State, sh: ui.Window) -> Option<Msg> needs { std.sys.Process, ui.WindowHost } {
+    if s.paste_ask && !eng.running() {
+        s.paste_ask = false
+        let text = sh.clipboard_read() ?? ""
+        if text.len > 0u64 {
+            return Option.Some(Msg.PasteText { text: move text })
+        }
+        if !eng.run("sh", capture_args(captures_dir(s.home))) {
+            return Option.None
+        }
+    }
+    let got = eng.poll()
+    if got.lines.len() == 0u64 {
+        return Option.None
+    }
+    Option.Some(Msg.Captured { path: got.lines[0u64].clone() })
+}

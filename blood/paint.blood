@@ -25,6 +25,8 @@ priv struct Palette {
     mark: ui.Color
     light: bool
     red: ui.Color
+    green: ui.Color
+    violet: ui.Color
 }
 
 /// Acento elegido y su versión más intensa.
@@ -69,6 +71,8 @@ priv fn palette(prefs: sessions.prefs.Prefs) -> Palette {
             mark: if orange { rgb(0x2563ebu32) } else { rgb(0xf59e0bu32) }
             light: true
             red: rgb(0xd02525u32)
+            green: rgb(0x16a34au32)
+            violet: rgb(0x7c3aedu32)
         }
     }
     let black = prefs.theme == "negro"
@@ -90,6 +94,8 @@ priv fn palette(prefs: sessions.prefs.Prefs) -> Palette {
         mark: if orange { rgb(0x60a5fau32) } else { rgb(0xf5b942u32) }
         light: false
         red: rgb(0xf87171u32)
+        green: rgb(0x4ade80u32)
+        violet: rgb(0xa78bfau32)
     }
 }
 
@@ -119,6 +125,7 @@ priv enum Glyph {
     Palette
     Gauge
     Keys
+    Pencil
 }
 
 /// Segmento en una grilla de 16 x 16 escalada por `u`.
@@ -274,12 +281,29 @@ priv fn paint_glyph(mut c: ui.canvas.Ctx, g: Glyph, size: f32, ink: ui.Color) {
             seg(mut c, u, 11.0, 6.8, 11.2, 6.8, st)
             seg(mut c, u, 5.5, 9.4, 10.5, 9.4, st)
         }
+        .Pencil => {
+            seg(mut c, u, 3.0, 13.0, 3.8, 9.8, st)
+            seg(mut c, u, 3.8, 9.8, 10.8, 2.8, st)
+            seg(mut c, u, 10.8, 2.8, 13.2, 5.2, st)
+            seg(mut c, u, 13.2, 5.2, 6.2, 12.2, st)
+            seg(mut c, u, 6.2, 12.2, 3.0, 13.0, st)
+        }
     }
 }
 
 priv fn icon(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, ink: ui.Color) {
     v.canvas_static(key, ui.Size { w: size, h: size }, |mut c| { paint_glyph(mut c, g, size, ink) })
 }
+
+/// Ícono que reemplaza a otro: aparece de a poco. Cada estado necesita su propia `key`.
+priv fn icon_fresh(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, ink: ui.Color) {
+    let st = v.style(ui.Style { fade_enter: true })
+    v.canvas_static_styled(key, ui.Size { w: size, h: size }, st, |mut c| { paint_glyph(mut c, g, size, ink) })
+}
+
+/// Ritmo de todo lo que se abre, se cierra o cambia de lugar: tarda lo mismo en los dos sentidos. Los
+/// de `ui.motion` salen más rápido de lo que entran.
+const EVEN: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.3, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.3, bounce: 0.0 } };
 
 priv fn icon_button(mut v: ui.View<Msg>, key: str, g: Glyph, base: ui.Color, p: Palette, move msg: Msg) {
     let st = v.style(ui.Style { bg: .Some(base), hover_bg: .Some(p.active), pressed_bg: .Some(p.active), radius: 8.0 })

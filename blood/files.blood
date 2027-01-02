@@ -130,6 +130,8 @@ pub fn matching(hits: Vec<Hit>, query: str, most: u64) -> Vec<u64> {
     out
 }
 
+const ATTACHED_HEAD: str = "Archivos adjuntos:"
+
 /// Agrega las rutas al mensaje: así Pi puede abrir PDF y planillas con sus herramientas, y también
 /// las imágenes si el modelo no las interpreta.
 pub fn with_paths(text: str, files: Vec<Hit>) -> str {
@@ -140,11 +142,59 @@ pub fn with_paths(text: str, files: Vec<Hit>) -> str {
     if out.len > 0u64 {
         out.push("\n\n")
     }
-    out.push("Archivos adjuntos:")
+    out.push(ATTACHED_HEAD)
     for f in files {
         out.push("\n- ${f.path}")
     }
     out
+}
+
+/// Separa de un mensaje las imágenes que `with_paths` dejó al final, para mostrarlas en lugar de su
+/// ruta. El resto de los adjuntos sigue en el texto.
+pub fn split_photos(text: str) -> (str, Vec<str>) {
+    let none = Vec.new<str>()
+    if !text.contains(ATTACHED_HEAD) {
+        return (text.clone(), move none)
+    }
+    let lines = text.split("\n")
+    let head = lines.len()
+    for i in 0..lines.len() {
+        if lines[i].trim() == ATTACHED_HEAD {
+            head = i
+        }
+    }
+    if head == lines.len() {
+        return (text.clone(), move none)
+    }
+    let photos = Vec.new<str>()
+    let rest = Vec.new<str>()
+    for i in head + 1u64..lines.len() {
+        let line = lines[i]
+        if line.trim().len == 0u64 {
+            continue
+        }
+        if !line.starts_with("- ") {
+            // No es la lista que arma la app.
+            return (text.clone(), move none)
+        }
+        let path = line[2u64..line.len].trim()
+        if path.starts_with("/") && kind_of(path) == Kind.Image {
+            photos.push(path)
+        } else {
+            rest.push(line.clone())
+        }
+    }
+    let out = Vec.new<str>()
+    for i in 0..head {
+        out.push(lines[i].clone())
+    }
+    if rest.len() > 0u64 {
+        out.push(ATTACHED_HEAD.clone())
+        for line in rest {
+            out.push(line.clone())
+        }
+    }
+    (std.text.join(out, "\n").trim(), move photos)
 }
 
 priv fn mime(name: str) -> str {
